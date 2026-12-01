@@ -1,213 +1,707 @@
-
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { QRCodeSVG } from "qrcode.react";
+import { supabase } from "./supabaseClient";
+import {
+  transcribeVoiceBlob,
+  generateCelebrationSummary,
+} from "./geminiService";
 import "./App.css";
 
-const STORAGE_KEY = "vowmemories-wishes";
+const MC_PIN = import.meta.env.VITE_MC_PIN || "1234";
+const COUPLE_PIN = import.meta.env.VITE_COUPLE_PIN || "2026";
 
-// Safely load saved wishes from the browser
-function loadWishes() {
-  try {
-    const savedWishes = localStorage.getItem(STORAGE_KEY);
-    return savedWishes ? JSON.parse(savedWishes) : [];
-  } catch (error) {
-    console.error("Unable to load saved messages:", error);
-    return [];
-  }
+const GUEST_LANGUAGES = [
+  { code: "lg", label: "Luganda" },
+  { code: "nyn", label: "Runyankole" },
+  { code: "xog", label: "Lusoga" },
+  { code: "ach", label: "Acholi" },
+  { code: "sw", label: "Kiswahili" },
+  { code: "fr", label: "French" },
+  { code: "en", label: "English" },
+];
+
+const LANG_BADGE = {
+  lg: "Luganda",
+  nyn: "Runyankole",
+  xog: "Lusoga",
+  ach: "Acholi",
+  sw: "Kiswahili",
+  fr: "French",
+  en: "English",
+};
+
+function extractStoragePath(audioUrl) {
+  if (!audioUrl) return null;
+  const marker = "/object/public/voice-wishes/";
+  const idx = audioUrl.indexOf(marker);
+  if (idx === -1) return null;
+  return decodeURIComponent(audioUrl.slice(idx + marker.length).split("?")[0]);
 }
 
-function saveWishes(wishes) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(wishes));
+function parseLanguagePrefix(rawText) {
+  if (!rawText) return { lang: "en", body: "" };
+  const match = rawText.match(/^\[(lg|nyn|xog|ach|sw|fr|en)\]\s*([\s\S]*)$/i);
+  if (match) {
+    return { lang: match[1].toLowerCase(), body: match[2] };
+  }
+  return { lang: "en", body: rawText };
 }
 
 function App() {
-  const isMC = window.location.pathname === "/mc";
+  const path = window.location.pathname;
+  const isMC = path === "/mc";
+  const isKeepsake = path === "/keepsake";
 
-  
+  const urlParams = new URLSearchParams(window.location.search);
+  const initialLangParam = urlParams.get("lang");
+  const initialTableParam = urlParams.get("table") || "";
+  const validInitialLang = GUEST_LANGUAGES.some(
+    (l) => l.code === initialLangParam
+  )
+    ? initialLangParam
+    : "lg";
+
+  const [mcUnlocked, setMcUnlocked] = useState(
+    () => sessionStorage.getItem("vm_mc_unlocked") === "true"
+  );
+  const [coupleUnlocked, setCoupleUnlocked] = useState(
+    () => sessionStorage.getItem("vm_couple_unlocked") === "true"
+  );
+  const [pinInput, setPinInput] = useState("");
+  const [pinError, setPinError] = useState("");
+
+  const [guestLanguage, setGuestLanguage] = useState(validInitialLang);
+  const [submissionMode, setSubmissionMode] = useState("wish");
+  const [wishType, setWishType] = useState("text");
+
   const [guestName, setGuestName] = useState("");
   const [message, setMessage] = useState("");
-  const [success, setSuccess] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
 
-  const [wishes, setWishes] = useState(loadWishes);
+  const [feedbackCategory, setFeedbackCategory] = useState("Comfort & Seating");
+  const [tableZone, setTableZone] = useState(initialTableParam);
+  const [feedbackNote, setFeedbackNote] = useState("");
+  const [feedbackInputType, setFeedbackInputType] = useState("text");
+  const [isUrgent, setIsUrgent] = useState(false);
 
+  const [recordingTarget, setRecordingTarget] = useState(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [audioBlob, setAudioBlob] = useState(null);
+  const [audioPreviewUrl, setAudioPreviewUrl] = useState("");
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const recordTimerRef = useRef(null);
+
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitStatusText, setSubmitStatusText] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
+
+  const [wishes, setWishes] = useState([]);
+  const [feedbackList, setFeedbackList] = useState([]);
+
+  const [aiStory, setAiStory] = useState("");
+  const [isGeneratingStory, setIsGeneratingStory] = useState(false);
+
+  // MC Slideshow & Audio Playback state
   const [currentWishIndex, setCurrentWishIndex] = useState(0);
-  const [isPaused, setIsPaused] = useState(true);
+  const [isPaused, setIsPaused] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [selectedTheme, setSelectedTheme] = useState("classic");
+  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "qr"
+  const [isAudioPlaying, setIsAudioPlaying] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const slideshowAudioRef = useRef(null);
+  const audioEndTimeoutRef = useRef(null);
 
-  const approvedWishes = wishes.filter(
-    (wish) => wish.approved === true
-  );
+  // QR Code Generator state
+  const [qrEventTitle, setQrEventTitle] = useState("Our Wedding Celebration");
+  const [qrTableLabel, setQrTableLabel] = useState("");
+  const [qrDefaultLang, setQrDefaultLang] = useState("lg");
+  const [qrCopied, setQrCopied] = useState(false);
 
-  const pendingWishes = wishes.filter(
-    (wish) => wish.approved !== true
-  );
-
-  
-  const filteredWishes = approvedWishes;
+  const approvedWishes = wishes.filter((w) => w.approved === true);
+  const pendingWishes = wishes.filter((w) => w.approved !== true);
+  const unresolvedFeedback = feedbackList.filter((f) => !f.resolved);
 
   const currentWish =
-    filteredWishes.length > 0
-      ? filteredWishes[currentWishIndex % filteredWishes.length]
+    approvedWishes.length > 0
+      ? approvedWishes[currentWishIndex % approvedWishes.length]
       : null;
 
+  const isCurrentSlideAudio = Boolean(
+    currentWish && currentWish.wish_type === "audio" && currentWish.audio_url
+  );
+
+  const generatedQrUrl = (() => {
+    const base = `${window.location.origin}/`;
+    const params = new URLSearchParams();
+    if (qrDefaultLang) params.set("lang", qrDefaultLang);
+    if (qrTableLabel.trim()) params.set("table", qrTableLabel.trim());
+    const query = params.toString();
+    return `${base}${query ? `?${query}` : ""}#send-wish`;
+  })();
+
+  function handleCopyQrLink() {
+    navigator.clipboard?.writeText(generatedQrUrl);
+    setQrCopied(true);
+    setTimeout(() => setQrCopied(false), 2500);
+  }
+
+  function handleUnlock(event, role) {
+    event.preventDefault();
+    const expected = role === "mc" ? MC_PIN : COUPLE_PIN;
+    if (pinInput.trim() === expected) {
+      if (role === "mc") {
+        setMcUnlocked(true);
+        sessionStorage.setItem("vm_mc_unlocked", "true");
+      } else {
+        setCoupleUnlocked(true);
+        sessionStorage.setItem("vm_couple_unlocked", "true");
+      }
+      setPinInput("");
+      setPinError("");
+    } else {
+      setPinError("Incorrect PIN. Please try again.");
+    }
+  }
+
+  function handleLock(role) {
+    if (role === "mc") {
+      setMcUnlocked(false);
+      sessionStorage.removeItem("vm_mc_unlocked");
+    } else {
+      setCoupleUnlocked(false);
+      sessionStorage.removeItem("vm_couple_unlocked");
+    }
+    setPinInput("");
+    setPinError("");
+  }
+
+  async function fetchAll() {
+    const { data: wishData } = await supabase
+      .from("wishes")
+      .select("*")
+      .order("created_at", { ascending: false });
+    if (wishData) setWishes(wishData);
+
+    const { data: fbData } = await supabase
+      .from("event_feedback")
+      .select("*")
+      .order("created_at", { ascending: false });
+    if (fbData) setFeedbackList(fbData);
+  }
+
+  useEffect(() => {
+    fetchAll();
+
+    const channel = supabase
+      .channel("vowmemories-live")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "wishes" },
+        () => fetchAll()
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "event_feedback" },
+        () => fetchAll()
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, []);
+
+  function clearAudio() {
+    if (audioPreviewUrl) {
+      URL.revokeObjectURL(audioPreviewUrl);
+    }
+    setAudioBlob(null);
+    setAudioPreviewUrl("");
+    setRecordingSeconds(0);
+    setRecordingTarget(null);
+  }
+
+  function stopRecording() {
+    if (mediaRecorderRef.current && isRecording) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+      clearInterval(recordTimerRef.current);
+    }
+  }
+
+  async function startRecording(target) {
+    try {
+      clearAudio();
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      audioChunksRef.current = [];
+      setRecordingTarget(target);
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+
+      recorder.onstop = () => {
+        const type = recorder.mimeType || "audio/webm";
+        const blob = new Blob(audioChunksRef.current, { type });
+        setAudioBlob(blob);
+        setAudioPreviewUrl(URL.createObjectURL(blob));
+        stream.getTracks().forEach((track) => track.stop());
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+      setRecordingSeconds(0);
+      setSuccessMessage("");
+
+      recordTimerRef.current = setInterval(() => {
+        setRecordingSeconds((prev) => {
+          if (prev >= 59) {
+            stopRecording();
+            return 60;
+          }
+          return prev + 1;
+        });
+      }, 1000);
+    } catch (err) {
+      console.error(err);
+      window.alert(
+        "Microphone access was blocked or unavailable. Please allow microphone permissions or type your note."
+      );
+    }
+  }
+
+  async function uploadVoiceBlob(blob) {
+    const ext = blob.type.includes("mp4") ? "mp4" : "webm";
+    const fileName = `voice-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 7)}.${ext}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from("voice-wishes")
+      .upload(fileName, blob, { contentType: blob.type || "audio/webm" });
+
+    if (uploadError) throw uploadError;
+
+    const { data: urlData } = supabase.storage
+      .from("voice-wishes")
+      .getPublicUrl(fileName);
+
+    return urlData.publicUrl;
+  }
+
   function handlePreview() {
-    if (!guestName.trim() || !message.trim()) {
-      window.alert("Please enter your name and message.");
+    if (!guestName.trim()) {
+      window.alert("Please enter your name.");
       return;
     }
-
-    setSuccess(false);
+    if (wishType === "text" && !message.trim()) {
+      window.alert("Please write your message.");
+      return;
+    }
+    if (wishType === "audio" && !audioBlob) {
+      window.alert("Please record a voice note first.");
+      return;
+    }
+    setSuccessMessage("");
     setShowPreview(true);
   }
 
-  function handleSubmit(event) {
+  async function handleSubmitWish(event) {
     event.preventDefault();
-
     if (!showPreview) {
       handlePreview();
       return;
     }
 
-     if (!guestName.trim() || !message.trim()) {
-      window.alert("Please enter your name and message.");
+    setIsSubmitting(true);
+    try {
+      let uploadedAudioUrl = null;
+      let textContent = message.trim();
+
+      if (wishType === "audio" && audioBlob) {
+        setSubmitStatusText("Uploading & converting speech to text...");
+        const url = await uploadVoiceBlob(audioBlob);
+        uploadedAudioUrl = url;
+
+        let transcript = "";
+        try {
+          transcript = await transcribeVoiceBlob(
+            audioBlob,
+            "wish",
+            guestLanguage
+          );
+        } catch (sttErr) {
+          console.warn("Speech-to-text skipped:", sttErr);
+        }
+
+        if (transcript && textContent) {
+          textContent = `${textContent} — ${transcript}`;
+        } else if (transcript) {
+          textContent = transcript;
+        } else if (!textContent) {
+          textContent = `Voice memory (${recordingSeconds}s)`;
+        }
+      } else {
+        setSubmitStatusText("Sending wish...");
+      }
+
+      const storedMessage = `[${guestLanguage}] ${textContent}`;
+
+      const { error: insertError } = await supabase.from("wishes").insert([
+        {
+          guest_name: guestName.trim(),
+          wish_type: wishType,
+          message: storedMessage,
+          audio_url: uploadedAudioUrl,
+          approved: false,
+        },
+      ]);
+
+      if (insertError) throw insertError;
+
+      setGuestName("");
+      setMessage("");
+      clearAudio();
       setShowPreview(false);
+      setSuccessMessage(
+        "Your wish has been sent to the event team for review. Thank you for celebrating with us!"
+      );
+      await fetchAll();
+    } catch (error) {
+      console.error("Submit wish failed:", error);
+      window.alert(
+        error?.message || "Could not send wish. Check your connection and try again."
+      );
+    } finally {
+      setIsSubmitting(false);
+      setSubmitStatusText("");
+    }
+  }
+
+  async function handleSubmitFeedback(event) {
+    event.preventDefault();
+
+    if (feedbackInputType === "text" && !feedbackNote.trim()) {
+      window.alert("Please share a brief note for the organizers.");
+      return;
+    }
+    if (feedbackInputType === "audio" && !audioBlob) {
+      window.alert("Please record a voice note for the organizers.");
       return;
     }
 
-    const newWish = {
-      id: Date.now(),
-      guestName: guestName.trim(),
-      message: message.trim(),
-      approved: false,
-      date: new Date().toISOString(),
-    };
+    setIsSubmitting(true);
+    try {
+      let uploadedAudioUrl = null;
+      let textContent = feedbackNote.trim();
 
-    const updatedWishes = [...wishes, newWish];
+      if (feedbackInputType === "audio" && audioBlob) {
+        setSubmitStatusText("Converting speech to text & sending...");
+        const url = await uploadVoiceBlob(audioBlob);
+        uploadedAudioUrl = url;
 
-    setWishes(updatedWishes);
-    saveWishes(updatedWishes);
+        let transcript = "";
+        try {
+          transcript = await transcribeVoiceBlob(
+            audioBlob,
+            "feedback",
+            guestLanguage
+          );
+        } catch (sttErr) {
+          console.warn("Speech-to-text skipped:", sttErr);
+        }
 
-    setGuestName("");
-    setMessage("");
-    setShowPreview(false);
-    setSuccess(true);
+        if (transcript && textContent) {
+          textContent = `${textContent} — ${transcript}`;
+        } else if (transcript) {
+          textContent = transcript;
+        } else if (!textContent) {
+          textContent = `Voice report (${recordingSeconds}s)`;
+        }
+      } else {
+        setSubmitStatusText("Sending...");
+      }
+
+      const storedNote = `[${guestLanguage}] ${textContent}`;
+
+      const { error } = await supabase.from("event_feedback").insert([
+        {
+          category: feedbackCategory,
+          table_zone: tableZone.trim() || "General",
+          note: storedNote,
+          audio_url: uploadedAudioUrl,
+          is_urgent: isUrgent,
+          resolved: false,
+        },
+      ]);
+
+      if (error) throw error;
+
+      setFeedbackNote("");
+      setIsUrgent(false);
+      clearAudio();
+      setSuccessMessage(
+        "Sent privately to the MC & organizers. It will NOT appear on the public screen."
+      );
+      await fetchAll();
+    } catch (error) {
+      console.error("Submit feedback failed:", error);
+      window.alert(
+        error?.message || "Could not send feedback. Please try again."
+      );
+    } finally {
+      setIsSubmitting(false);
+      setSubmitStatusText("");
+    }
   }
-   
-  function handleApprove(wishId) {
-    const updatedWishes = wishes.map((wish) =>
-      wish.id === wishId
-        ? { ...wish, approved: true }
-        : wish
-    );
 
-       setWishes(updatedWishes);
-    saveWishes(updatedWishes);
+  async function handleGenerateStory() {
+    if (approvedWishes.length === 0) return;
+    setIsGeneratingStory(true);
+    try {
+      const plainWishes = approvedWishes.map((w) => ({
+        ...w,
+        message: parseLanguagePrefix(w.message).body,
+      }));
+      const story = await generateCelebrationSummary(plainWishes);
+      setAiStory(story);
+    } catch (err) {
+      window.alert(err.message || "Could not generate celebration story.");
+    } finally {
+      setIsGeneratingStory(false);
+    }
   }
 
-  function handleReject(wishId) {
-    const updatedWishes = wishes.filter(
-      (wish) => wish.id !== wishId
-    );
+  async function handleApprove(wishId) {
+    await supabase.from("wishes").update({ approved: true }).eq("id", wishId);
+    await fetchAll();
+  }
 
-    setWishes(updatedWishes);
-    saveWishes(updatedWishes);
+  async function handleDeleteWish(wish) {
+    const confirmed = window.confirm(
+      `Delete the wish from "${wish.guest_name}"?`
+    );
+    if (!confirmed) return;
+
+    const storagePath = extractStoragePath(wish.audio_url);
+    if (storagePath) {
+      await supabase.storage.from("voice-wishes").remove([storagePath]);
+    }
+
+    await supabase.from("wishes").delete().eq("id", wish.id);
+    await fetchAll();
+  }
+
+  async function handleResolveFeedback(id) {
+    await supabase
+      .from("event_feedback")
+      .update({ resolved: true })
+      .eq("id", id);
+    await fetchAll();
+  }
+
+  async function handleDeleteFeedback(item) {
+    const confirmed = window.confirm("Delete this private organizer note?");
+    if (!confirmed) return;
+
+    const storagePath = extractStoragePath(item.audio_url);
+    if (storagePath) {
+      await supabase.storage.from("voice-wishes").remove([storagePath]);
+    }
+
+    await supabase.from("event_feedback").delete().eq("id", item.id);
+    await fetchAll();
   }
 
   function showPreviousWish() {
-    if (filteredWishes.length === 0) return;
-
+    if (approvedWishes.length === 0) return;
+    clearTimeout(audioEndTimeoutRef.current);
+    setIsAudioPlaying(false);
     setCurrentWishIndex(
-      (previousIndex) =>
-        (previousIndex - 1 + filteredWishes.length) %
-        filteredWishes.length
+      (prev) => (prev - 1 + approvedWishes.length) % approvedWishes.length
     );
   }
 
-   function showNextWish() {
-    if (filteredWishes.length === 0) return;
+  function showNextWish() {
+    if (approvedWishes.length === 0) return;
+    clearTimeout(audioEndTimeoutRef.current);
+    setIsAudioPlaying(false);
+    setCurrentWishIndex((prev) => (prev + 1) % approvedWishes.length);
+  }
 
-    setCurrentWishIndex(
-      (previousIndex) =>
-        (previousIndex + 1) % filteredWishes.length
-    );
+  function handleToggleSlideshowPause() {
+    const nextPaused = !isPaused;
+    setIsPaused(nextPaused);
+    setAutoplayBlocked(false);
+
+    if (slideshowAudioRef.current) {
+      if (nextPaused) {
+        slideshowAudioRef.current.pause();
+      } else if (isCurrentSlideAudio) {
+        slideshowAudioRef.current.play().catch(() => {
+          setAutoplayBlocked(true);
+        });
+      }
+    }
   }
 
   useEffect(() => {
-    if (isPaused || filteredWishes.length <= 1) {
+    clearTimeout(audioEndTimeoutRef.current);
+    setIsAudioPlaying(false);
+
+    if (!isMC || !mcUnlocked || isPaused || !isCurrentSlideAudio) {
       return;
     }
 
-    const timer = setInterval(() => {
-      setCurrentWishIndex(
-        (previousIndex) =>
-          (previousIndex + 1) % filteredWishes.length
-      );
-    }, 5000);
+    const audioEl = slideshowAudioRef.current;
+    if (!audioEl) return;
 
-      return () => clearInterval(timer);
-  }, [isPaused, filteredWishes.length]);
+    audioEl.currentTime = 0;
+    const playPromise = audioEl.play();
+    if (playPromise !== undefined) {
+      playPromise
+        .then(() => {
+          setAutoplayBlocked(false);
+        })
+        .catch(() => {
+          setAutoplayBlocked(true);
+        });
+    }
+  }, [currentWish?.id, isMC, mcUnlocked, isPaused, isCurrentSlideAudio]);
 
   useEffect(() => {
-    function syncWishes(event) {
-      if (event.key === STORAGE_KEY) {
-        setWishes(loadWishes());
-      }
-    }
+    if (isPaused || approvedWishes.length <= 1) return;
+    if (isCurrentSlideAudio) return;
 
-    window.addEventListener("storage", syncWishes);
-    return () => window.removeEventListener("storage", syncWishes);
+    const timer = setInterval(() => {
+      setCurrentWishIndex((prev) => (prev + 1) % approvedWishes.length);
+    }, 6000);
+
+    return () => clearInterval(timer);
+  }, [isPaused, approvedWishes.length, isCurrentSlideAudio, currentWish?.id]);
+
+  useEffect(() => {
+    return () => clearTimeout(audioEndTimeoutRef.current);
   }, []);
+
+  const parsedCurrentWish = currentWish
+    ? parseLanguagePrefix(currentWish.message)
+    : null;
 
   return (
     <div className="app">
-
       <header className="navbar">
         <a href="/" className="logo">
           VowMemories<span>.</span>
         </a>
 
-        {!isMC && (
-          <nav aria-label="Main navigation">
-            <a href="#home">Home</a>
-            <a href="#how-it-works">How it works</a>
-            <a href="#send-wish">Share a Wish</a>
-          </nav>
-        )}
+        <nav aria-label="Main navigation">
+          {!isMC && !isKeepsake && (
+            <>
+              <a href="#home">Home</a>
+              <a href="#how-it-works">How it works</a>
+              <a href="#send-wish">Share a Wish</a>
+            </>
+          )}
+          <a href="/keepsake">Couple's Vault</a>
+          <a href="/mc">MC Console</a>
+        </nav>
       </header>
 
-      {isMC && (
-        <main className="mc-page">
+      {/* ==================== 1. MC & ORGANIZER CONSOLE (/mc) ==================== */}
+      {isMC && !mcUnlocked && (
+        <main className="wish-section" style={{ minHeight: "75vh", paddingTop: "4rem" }}>
+          <p className="eyebrow">RESTRICTED ACCESS</p>
+          <h2>MC & Organizer Console</h2>
+          <p>Enter the event staff PIN to manage live wishes and private guest alerts.</p>
 
+          <form
+            className="wish-form"
+            style={{ maxWidth: "420px", margin: "1.5rem auto" }}
+            onSubmit={(e) => handleUnlock(e, "mc")}
+          >
+            <label htmlFor="mc-pin-input">MC Security PIN</label>
+            <input
+              id="mc-pin-input"
+              type="password"
+              inputMode="numeric"
+              placeholder="Enter 4-digit PIN"
+              value={pinInput}
+              onChange={(e) => {
+                setPinInput(e.target.value);
+                setPinError("");
+              }}
+              required
+            />
+            {pinError && (
+              <p style={{ color: "#b91c1c", marginBottom: "0.75rem" }}>{pinError}</p>
+            )}
+            <button type="submit" className="submit-button">
+              Unlock MC Console
+            </button>
+            <p style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}>
+              Default demo PIN: <strong>{MC_PIN}</strong>
+            </p>
+          </form>
+        </main>
+      )}
+
+      {isMC && mcUnlocked && (
+        <main className="mc-page">
           <section
             className={`slideshow-section theme-${selectedTheme}`}
             id="live-display"
           >
-
             <div className="slideshow-header">
               <div className="slideshow-logo">
-                <h1>VowMemories</h1>
+                <h1
+                  style={{
+                    color: "#fdf8f2",
+                    textShadow: "0 2px 10px rgba(0, 0, 0, 0.55)",
+                  }}
+                >
+                  VowMemories
+                </h1>
               </div>
-
-              <h2>Live Event Messages</h2>
-
+              <h2
+                style={{
+                  color: "#fdf8f2",
+                  textShadow: "0 2px 10px rgba(0, 0, 0, 0.55)",
+                }}
+              >
+                Live Event Messages
+              </h2>
               <p className="live-indicator">
                 <span className="live-dot"></span>
-                LIVE
+                {isAudioPlaying ? "PLAYING VOICE MEMORY" : "LIVE"}
               </p>
             </div>
 
-        <div className="theme-selector">
-              <label htmlFor="theme">
+            <div
+              className="theme-selector"
+              style={{
+                color: "#fdf8f2",
+                textShadow: "0 1px 6px rgba(0, 0, 0, 0.55)",
+              }}
+            >
+              <label htmlFor="theme" style={{ color: "#fdf8f2" }}>
                 Presentation Theme:
               </label>
-
               <select
                 id="theme"
                 value={selectedTheme}
-                onChange={(event) =>
-                  setSelectedTheme(event.target.value)
-                }
+                onChange={(e) => setSelectedTheme(e.target.value)}
               >
                 <option value="classic">Classic Ivory</option>
                 <option value="champagne">Champagne Gold</option>
@@ -216,31 +710,72 @@ function App() {
             </div>
 
             <div className="slideshow-card">
-              {currentWish ? (
+              {currentWish && parsedCurrentWish ? (
                 <>
-                  <span className="slideshow-heart">
-                  </span>
-
                   <p className="wish-label">
-                    A MESSAGE OF LOVE
-                  </p>   
-
-                 <h3>{currentWish.guestName}</h3>
-
-                  <span className="wish-divider"></span>
-
-                  <p className="slideshow-message">
-                    "{currentWish.message}"
+                    {currentWish.wish_type === "audio"
+                      ? "A VOICE MEMORY OF LOVE"
+                      : "A MESSAGE OF LOVE"}
                   </p>
 
-                  <small>
-                    A message for this celebration
-                  </small>
+                  <h3>{currentWish.guest_name}</h3>
+                  <span className="wish-divider"></span>
+
+                  {isCurrentSlideAudio ? (
+                    <div style={{ margin: "1rem auto", maxWidth: "460px" }}>
+                      <audio
+                        key={currentWish.id}
+                        ref={slideshowAudioRef}
+                        controls
+                        autoPlay={!isPaused}
+                        src={currentWish.audio_url}
+                        style={{ width: "100%" }}
+                        onPlay={() => {
+                          setIsAudioPlaying(true);
+                          setAutoplayBlocked(false);
+                        }}
+                        onPause={() => setIsAudioPlaying(false)}
+                        onEnded={() => {
+                          setIsAudioPlaying(false);
+                          if (!isPaused && approvedWishes.length > 1) {
+                            audioEndTimeoutRef.current = setTimeout(() => {
+                              setCurrentWishIndex(
+                                (prev) => (prev + 1) % approvedWishes.length
+                              );
+                            }, 1500);
+                          }
+                        }}
+                      />
+
+                      {autoplayBlocked && !isPaused && (
+                        <button
+                          type="button"
+                          className="submit-button"
+                          style={{ marginTop: "0.75rem" }}
+                          onClick={() => {
+                            slideshowAudioRef.current?.play().then(() => {
+                              setAutoplayBlocked(false);
+                            });
+                          }}
+                        >
+                          Enable Auto-Audio for Live Screen
+                        </button>
+                      )}
+
+                      {parsedCurrentWish.body && (
+                        <p className="slideshow-message">
+                          "{parsedCurrentWish.body}"
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="slideshow-message">"{parsedCurrentWish.body}"</p>
+                  )}
                 </>
               ) : (
                 <p>
-                  Approved messages will appear here once they
-                  are ready to be shared.
+                  Approved messages will appear here once they are ready to be
+                  shared.
                 </p>
               )}
             </div>
@@ -248,423 +783,1024 @@ function App() {
             <div className="message-counter">
               <span>
                 Message{" "}
-                {filteredWishes.length > 0
-                  ? (currentWishIndex % filteredWishes.length) + 1
+                {approvedWishes.length > 0
+                  ? (currentWishIndex % approvedWishes.length) + 1
                   : 0}
-              </span>   
-
-               <span className="counter-divider">/</span>
-
-              <span>{filteredWishes.length}</span>
+              </span>
+              <span className="counter-divider">/</span>
+              <span>{approvedWishes.length}</span>
             </div>
 
             <div className="slideshow-controls">
-
               {showControls && (
                 <>
                   <button
                     type="button"
                     className="slide-control"
                     onClick={showPreviousWish}
-                    disabled={filteredWishes.length === 0}
-                    aria-label="Previous wish"
+                    disabled={approvedWishes.length === 0}
                   >
-                    <svg
-                      viewBox="0 0 24 24"
-                      width="18"
-                      height="18"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M19 12H5" />
-                      <path d="m12 5-7 7 7 7" />
-                    </svg>
-
-            <span>Previous</span>
+                    <span>← Previous</span>
                   </button>
-
 
                   <button
                     type="button"
                     className="slide-control pause-control"
-                    onClick={() => setIsPaused(!isPaused)}
-                    disabled={filteredWishes.length === 0}
-                    aria-label={
-                      isPaused
-                        ? "Resume slideshow"
-                        : "Pause slideshow"
-                    }
+                    onClick={handleToggleSlideshowPause}
+                    disabled={approvedWishes.length === 0}
                   >
-                    <span className="button-play-icon">
-                      {isPaused ? "▶" : "Ⅱ"}
-                    </span>
+                    <span>{isPaused ? "▶ Resume" : "Ⅱ Pause"}</span>
+                  </button>
 
-                    <span>
-                      {isPaused ? "Resume" : "Pause"}
-                    </span>
-                  </button>    
-
-
-                     <button
+                  <button
                     type="button"
                     className="slide-control"
                     onClick={showNextWish}
-                    disabled={filteredWishes.length === 0}
-                    aria-label="Next wish"
+                    disabled={approvedWishes.length === 0}
                   >
-                    <span>Next</span>
+                    <span>Next →</span>
+                  </button>
 
-                    <svg
-                      viewBox="0 0 24 24"
-                      width="18"
-                      height="18"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M5 12h14" />
-                      <path d="m12 5 7 7-7 7" />
-                    </svg>
-                  </button>   
-
-
-                   <button
+                  <button
                     type="button"
                     onClick={() => {
-                      const display = document.getElementById(
-                        "live-display"
-                      );
-
-                      if (
-                        display &&
-                        display.requestFullscreen
-                      ) {
-                        display.requestFullscreen();
-                      }
+                      const display = document.getElementById("live-display");
+                      if (display?.requestFullscreen) display.requestFullscreen();
                     }}
                   >
                     <span>⛶</span> Full Screen
                   </button>
                 </>
-              )}   
+              )}
 
-
-            <button
+              <button
                 type="button"
                 className="slide-control"
                 onClick={() => setShowControls(!showControls)}
-                aria-expanded={showControls}
               >
-                {showControls
-                  ? "Hide Controls"
-                  : "Show Controls"}
+                {showControls ? "Hide Controls" : "Show Controls"}
               </button>
-
-            </div>  
-
-
-      <div className="slideshow-footer">
-              <p>VOWMEMORIES . CELEBRATING MOMENTS</p>
             </div>
 
+            <div className="slideshow-footer">
+              <p>VOWMEMORIES . CELEBRATING MOMENTS</p>
+            </div>
           </section>
 
           <section className="saved-wishes">
-
             <div className="dashboard-heading">
-              <p className="eyebrow">EVENT MANAGEMENT</p>
-
-              <h2>Messages Dashboard</h2>
-
+              <p className="eyebrow">EVENT COMMAND CENTER</p>
+              <h2>MC & Organizer Dashboard</h2>
               <p>
-                Review guest messages and choose which ones
-                will appear during the event.
+                Approve public wishes for the screen, handle private guest
+                comfort notes, or print table QR cards.
               </p>
+              <button
+                type="button"
+                onClick={() => handleLock("mc")}
+                style={{ marginTop: "0.75rem" }}
+              >
+                Lock MC Console
+              </button>
             </div>
 
             <div className="wish-summary">
-
               <div className="summary-card">
-                <h3>{wishes.length}</h3>
-                <p>Total Messages</p>
-              </div>  
-
-               <div className="summary-card">
                 <h3>{pendingWishes.length}</h3>
-                <p>Awaiting Approval</p>
+                <p>Wishes Awaiting Approval</p>
               </div>
-
               <div className="summary-card">
                 <h3>{approvedWishes.length}</h3>
-                <p>Approved Messages</p>
+                <p>Live on Screen</p>
               </div>
-
+              <div className="summary-card">
+                <h3>{unresolvedFeedback.length}</h3>
+                <p>Private Organizer Alerts</p>
+              </div>
             </div>
 
-            <div className="pending-section">
+            <div
+              className="preview-actions"
+              style={{
+                justifyContent: "center",
+                marginBottom: "1.5rem",
+                flexWrap: "wrap",
+              }}
+            >
+              <button
+                type="button"
+                className={mcTab === "wishes" ? "submit-button" : ""}
+                onClick={() => setMcTab("wishes")}
+              >
+                Guest Wishes ({pendingWishes.length} Pending)
+              </button>
+              <button
+                type="button"
+                className={mcTab === "pulse" ? "submit-button" : ""}
+                onClick={() => setMcTab("pulse")}
+              >
+                Whisper-to-MC Pulse ({unresolvedFeedback.length})
+              </button>
+              <button
+                type="button"
+                className={mcTab === "qr" ? "submit-button" : ""}
+                onClick={() => setMcTab("qr")}
+              >
+                Guest QR Code
+              </button>
+            </div>
 
-              <h3>
-                Messages Awaiting Approval ({pendingWishes.length})
-              </h3>
+            {mcTab === "wishes" && (
+              <>
+                <div className="pending-section">
+                  <h3>Messages Awaiting Approval ({pendingWishes.length})</h3>
+                  {pendingWishes.length === 0 ? (
+                    <p>No messages are waiting for approval.</p>
+                  ) : (
+                    pendingWishes.map((wish) => {
+                      const parsed = parseLanguagePrefix(wish.message);
+                      return (
+                        <div className="wish-card" key={wish.id}>
+                          <h4>
+                            {wish.guest_name}{" "}
+                            <small>
+                              ({wish.wish_type === "audio" ? "Voice Note" : "Written"} •{" "}
+                              {LANG_BADGE[parsed.lang] || "English"})
+                            </small>
+                          </h4>
 
-              {pendingWishes.length === 0 ? (
-                <p>No messages are waiting for approval.</p>
-              ) : (
-                pendingWishes.map((wish) => (
-                  <div className="wish-card" key={wish.id}>
+                          {wish.wish_type === "audio" && wish.audio_url && (
+                            <audio
+                              controls
+                              src={wish.audio_url}
+                              style={{ width: "100%", margin: "0.5rem 0" }}
+                            />
+                          )}
 
-                    <h4>{wish.guestName}</h4>
+                          <p>{parsed.body}</p>
 
-                    <p>{wish.message}</p>
+                          <div className="moderation-buttons">
+                            <button
+                              type="button"
+                              onClick={() => handleApprove(wish.id)}
+                            >
+                              Approve & Display
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteWish(wish)}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
 
+                <div className="approved-section">
+                  <h3>Approved Messages ({approvedWishes.length})</h3>
+                  {approvedWishes.map((wish) => {
+                    const parsed = parseLanguagePrefix(wish.message);
+                    return (
+                      <div className="wish-card" key={wish.id}>
+                        <h4>
+                          {wish.guest_name}{" "}
+                          <small>({LANG_BADGE[parsed.lang] || "English"})</small>
+                        </h4>
+                        {wish.wish_type === "audio" && wish.audio_url && (
+                          <audio
+                            controls
+                            src={wish.audio_url}
+                            style={{ width: "100%", margin: "0.5rem 0" }}
+                          />
+                        )}
+                        <p>{parsed.body}</p>
+                        <div className="moderation-buttons">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteWish(wish)}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
 
-                    <div className="moderation-buttons">
-
-                      <button
-                        type="button"
-                        onClick={() => handleApprove(wish.id)}
+            {mcTab === "pulse" && (
+              <div className="pending-section">
+                <h3>Private Event Feedback & Praise (Never Public)</h3>
+                {feedbackList.length === 0 ? (
+                  <p>No private organizer notes yet.</p>
+                ) : (
+                  feedbackList.map((item) => {
+                    const parsed = parseLanguagePrefix(item.note);
+                    return (
+                      <div
+                        className="wish-card"
+                        key={item.id}
+                        style={{
+                          borderLeft: item.is_urgent
+                            ? "5px solid #b91c1c"
+                            : "5px solid #6b2135",
+                          opacity: item.resolved ? 0.7 : 1,
+                        }}
                       >
-                        Approve
-                      </button>
+                        <h4>
+                          {item.is_urgent ? "URGENT • " : ""}
+                          {item.category} — Table/Zone: {item.table_zone}{" "}
+                          <small>({LANG_BADGE[parsed.lang] || "English"})</small>
+                        </h4>
+                        {item.audio_url && (
+                          <audio
+                            controls
+                            src={item.audio_url}
+                            style={{ width: "100%", margin: "0.5rem 0" }}
+                          />
+                        )}
+                        <p>{parsed.body}</p>
+                        <div className="moderation-buttons">
+                          {!item.resolved ? (
+                            <button
+                              type="button"
+                              onClick={() => handleResolveFeedback(item.id)}
+                            >
+                              Mark Handled
+                            </button>
+                          ) : (
+                            <small>✓ Handled by organizers</small>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteFeedback(item)}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
 
-                      <button
-                        type="button"
-                        onClick={() => handleReject(wish.id)}
+            {mcTab === "qr" && (
+              <div className="pending-section">
+                <h3>Printable Event & Table QR Generator</h3>
+                <p>
+                  Print or display this QR code on reception tables so guests
+                  scan straight into VowMemories on their phones.
+                </p>
+
+                <div
+                  className="wish-form"
+                  style={{ maxWidth: "520px", margin: "1.25rem auto" }}
+                >
+                  <label htmlFor="qr-event-title">Celebration Title</label>
+                  <input
+                    id="qr-event-title"
+                    type="text"
+                    placeholder="e.g., Sarah & David's Wedding"
+                    value={qrEventTitle}
+                    onChange={(e) => setQrEventTitle(e.target.value)}
+                  />
+
+                  <label htmlFor="qr-table-label">
+                    Table or Zone Label (optional — auto-fills for guests)
+                  </label>
+                  <input
+                    id="qr-table-label"
+                    type="text"
+                    placeholder="e.g., Table 4, VIP Tent"
+                    value={qrTableLabel}
+                    onChange={(e) => setQrTableLabel(e.target.value)}
+                  />
+
+                  <label htmlFor="qr-default-lang">
+                    Default Guest Language on Scan
+                  </label>
+                  <select
+                    id="qr-default-lang"
+                    value={qrDefaultLang}
+                    onChange={(e) => setQrDefaultLang(e.target.value)}
+                    style={{
+                      width: "100%",
+                      padding: "0.85rem",
+                      borderRadius: "8px",
+                      marginBottom: "1rem",
+                    }}
+                  >
+                    {GUEST_LANGUAGES.map((lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        {lang.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div
+                    style={{
+                      background: "#ffffff",
+                      border: "2px solid #e7ddd3",
+                      borderRadius: "16px",
+                      padding: "1.75rem",
+                      textAlign: "center",
+                      margin: "1rem 0",
+                    }}
+                  >
+                    <p
+                      className="eyebrow"
+                      style={{ marginBottom: "0.35rem" }}
+                    >
+                      VOWMEMORIES GUESTBOOK
+                    </p>
+                    <h3 style={{ marginBottom: "0.25rem" }}>
+                      {qrEventTitle || "Our Celebration"}
+                    </h3>
+                    {qrTableLabel.trim() && (
+                      <p
+                        style={{
+                          fontWeight: 600,
+                          color: "#6b2135",
+                          marginBottom: "0.75rem",
+                        }}
                       >
-                        Reject
-                      </button>
+                        {qrTableLabel.trim()}
+                      </p>
+                    )}
 
+                    <div
+                      style={{
+                        display: "inline-block",
+                        padding: "1rem",
+                        background: "#ffffff",
+                        borderRadius: "12px",
+                      }}
+                    >
+                      <QRCodeSVG
+                        value={generatedQrUrl}
+                        size={210}
+                        level="H"
+                        fgColor="#3f1722"
+                        bgColor="#ffffff"
+                      />
                     </div>
 
+                    <p style={{ marginTop: "0.85rem", fontSize: "0.95rem" }}>
+                      Scan to leave a written wish, record a voice blessing, or
+                      message the organizers.
+                    </p>
+                    <small
+                      style={{
+                        display: "block",
+                        marginTop: "0.4rem",
+                        wordBreak: "break-all",
+                        opacity: 0.7,
+                      }}
+                    >
+                      {generatedQrUrl}
+                    </small>
                   </div>
-                ))
-              )}
 
-            </div>
-
-            <div className="approved-section">
-
-              <h3>
-                Approved Messages ({approvedWishes.length})
-              </h3>
-
-              <p>
-                These approved messages are ready for the slideshow.
-              </p>
-
-              {filteredWishes.length === 0 ? (
-                <p>
-                  No approved messages yet.
-                </p>
-              ) : (
-                filteredWishes.map((wish) => (
-                  <div className="wish-card" key={wish.id}>
-
-                    <h4>{wish.guestName}</h4>
-
-                    <p>{wish.message}</p>
-
-
+                  <div
+                    className="preview-actions"
+                    style={{ justifyContent: "center" }}
+                  >
+                    <button
+                      type="button"
+                      className="submit-button"
+                      onClick={() => window.print()}
+                    >
+                      Print Table QR Card
+                    </button>
+                    <button type="button" onClick={handleCopyQrLink}>
+                      {qrCopied ? "✓ Link Copied!" : "Copy Guest Link"}
+                    </button>
                   </div>
-                ))
-              )}
-
-            </div>
-
+                </div>
+              </div>
+            )}
           </section>
-
         </main>
       )}
-    
 
-    {!isMC && (
-        <main>
+      {/* ==================== 2. COUPLE'S KEEPSAKE VAULT (/keepsake) ==================== */}
+      {isKeepsake && !coupleUnlocked && (
+        <main className="wish-section" style={{ minHeight: "75vh", paddingTop: "4rem" }}>
+          <p className="eyebrow">PRIVATE KEEPSAKE</p>
+          <h2>Bride & Groom Memory Vault</h2>
+          <p>Enter the couple's PIN to read and listen to all saved wedding memories.</p>
 
-          <section className="hero" id="home">
-
-            <p className="eyebrow">
-              A MOMENT WORTH REMEMBERING
+          <form
+            className="wish-form"
+            style={{ maxWidth: "420px", margin: "1.5rem auto" }}
+            onSubmit={(e) => handleUnlock(e, "couple")}
+          >
+            <label htmlFor="couple-pin-input">Couple's Keepsake PIN</label>
+            <input
+              id="couple-pin-input"
+              type="password"
+              inputMode="numeric"
+              placeholder="Enter 4-digit PIN"
+              value={pinInput}
+              onChange={(e) => {
+                setPinInput(e.target.value);
+                setPinError("");
+              }}
+              required
+            />
+            {pinError && (
+              <p style={{ color: "#b91c1c", marginBottom: "0.75rem" }}>{pinError}</p>
+            )}
+            <button type="submit" className="submit-button">
+              Open Keepsake Vault
+            </button>
+            <p style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}>
+              Default demo PIN: <strong>{COUPLE_PIN}</strong>
             </p>
+          </form>
+        </main>
+      )}
 
+      {isKeepsake && coupleUnlocked && (
+        <main className="saved-wishes" style={{ paddingTop: "3rem" }}>
+          <div className="dashboard-heading">
+            <p className="eyebrow">FOREVER ARCHIVE</p>
+            <h2>Bride & Groom Keepsake Book</h2>
+            <p>
+              Every approved written note and voice recording shared on your
+              special day.
+            </p>
+            <div
+              className="preview-actions"
+              style={{
+                justifyContent: "center",
+                marginTop: "1rem",
+                flexWrap: "wrap",
+              }}
+            >
+              <button
+                type="button"
+                className="submit-button"
+                onClick={handleGenerateStory}
+                disabled={isGeneratingStory || approvedWishes.length === 0}
+              >
+                {isGeneratingStory
+                  ? "Crafting AI Foreword..."
+                  : "Generate AI Celebration Story"}
+              </button>
+              <button type="button" onClick={() => window.print()}>
+                Save / Print Memory Book
+              </button>
+              <button type="button" onClick={() => handleLock("couple")}>
+                Lock Vault
+              </button>
+            </div>
+          </div>
+
+          {aiStory && (
+            <div
+              className="wish-card"
+              style={{
+                borderLeft: "5px solid #b68d40",
+                background: "#fdfbf7",
+                marginBottom: "2rem",
+              }}
+            >
+              <p className="eyebrow">AI KEEPSAKE FOREWORD</p>
+              <h3>The Story of Your Celebration</h3>
+              <p style={{ whiteSpace: "pre-line", lineHeight: 1.7 }}>{aiStory}</p>
+            </div>
+          )}
+
+          {approvedWishes.length === 0 ? (
+            <p style={{ textAlign: "center" }}>
+              Approved wishes will be preserved here for the couple.
+            </p>
+          ) : (
+            approvedWishes.map((wish) => {
+              const parsed = parseLanguagePrefix(wish.message);
+              return (
+                <div className="wish-card" key={wish.id}>
+                  <h4>
+                    {wish.guest_name}{" "}
+                    <small>({LANG_BADGE[parsed.lang] || "English"})</small>
+                  </h4>
+                  <small>{new Date(wish.created_at).toLocaleString()}</small>
+                  {wish.wish_type === "audio" && wish.audio_url && (
+                    <audio
+                      controls
+                      src={wish.audio_url}
+                      style={{ width: "100%", margin: "0.75rem 0" }}
+                    />
+                  )}
+                  <p>{parsed.body}</p>
+                </div>
+              );
+            })
+          )}
+        </main>
+      )}
+
+      {/* ==================== 3. GUEST EXPERIENCE (/) ==================== */}
+      {!isMC && !isKeepsake && (
+        <main>
+          <section className="hero" id="home">
+            <p className="eyebrow">A MOMENT WORTH REMEMBERING</p>
             <h1 className="hero-title">
               <span>Your words deserve</span>
-
-              <span className="hero-highlight">
-                to be remembered.
-              </span>
+              <span className="hero-highlight">to be remembered.</span>
             </h1>
-
             <p className="hero-description">
-              Every celebration creates beautiful memories.
-              Leave a heartfelt message that can be treasured
-              long after the special day.
+              Leave a written wish, record a voice blessing in your preferred
+              language, or send a quiet note to the event organizers in real time.
             </p>
-
-
             <div className="hero-buttons">
-
-              <a href="#send-wish" className="primary-button"
-              >
+              <a href="#send-wish" className="primary-button">
                 Leave a Message
               </a>
-
-              <a
-                href="#how-it-works"
-                className="secondary-button"
-              >
+              <a href="#how-it-works" className="secondary-button">
                 Discover VowMemories
               </a>
-
             </div>
-
             <div className="hero-note">
-              <span></span>
-              A guestbook for messages, memories, and meaningful moments.
+              <span></span>A guestbook for messages, voice memories, and
+              meaningful moments.
             </div>
-
           </section>
 
-          <section className="how-section" id="how-it-works" >
-
-            <p className="eyebrow">
-              A MEMORY IN THREE SIMPLE STEPS
-            </p>
-
+          <section className="how-section" id="how-it-works">
+            <p className="eyebrow">A MEMORY IN THREE SIMPLE STEPS</p>
             <h2>Make your words part of the celebration</h2>
-
             <p>
-              Share a message, preview your words, and leave
-              something meaningful for the host to remember.
+              Type or speak from the heart, preview before sending, and share in
+              the celebration.
             </p>
-
 
             <div className="steps-grid">
               <div className="step-card">
                 <span className="step-number">01</span>
-                <h3>Write Your Message</h3>
+                <h3>Write or Record</h3>
                 <p>
-                  Share your name and write a heartfelt
-                  message.
+                  Type a heartfelt wish, record a 60-second voice note, or send
+                  private feedback to the MC.
                 </p>
               </div>
 
-
               <div className="step-card">
-              <span className="step-number">02</span>
-              <h3>Preview & Submit</h3>
-              <p>
-                  Read through your message before submitting.</p>
+                <span className="step-number">02</span>
+                <h3>Preview & Submit</h3>
+                <p>
+                  Read or listen back to your memory before sending it live.
+                </p>
               </div>
 
-
               <div className="step-card">
-              <span className="step-number">03</span>
-              <h3>Make It Memorable</h3>
+                <span className="step-number">03</span>
+                <h3>Make It Memorable</h3>
                 <p>
-                 Your message can be shared during the event once approved.
+                  Approved wishes appear on the live screen and stay saved in
+                  the couple's keepsake book.
                 </p>
               </div>
             </div>
           </section>
 
-<section className="wish-section" id="send-wish">
-          <p className="eyebrow">A NOTE FROM THE HEART</p>
-
+          <section className="wish-section" id="send-wish">
+            <p className="eyebrow">A NOTE FROM THE HEART</p>
             <h2>Leave a beautiful memory</h2>
-
             <p>
-              Take a moment to share your thoughts and good wishes.
+              Choose whether to send a public celebration wish or a private note
+              to the event team.
             </p>
 
-            <form className="wish-form" onSubmit={handleSubmit}>
-              {!showPreview ? (
-                <>
-            <label htmlFor="guest-display-name"> Your name</label>
+            <div
+              className="preview-actions"
+              style={{ justifyContent: "center", marginBottom: "1.5rem" }}
+            >
+              <button
+                type="button"
+                className={submissionMode === "wish" ? "submit-button" : ""}
+                onClick={() => {
+                  stopRecording();
+                  clearAudio();
+                  setSubmissionMode("wish");
+                  setShowPreview(false);
+                  setSuccessMessage("");
+                }}
+              >
+                Wish for the Couple
+              </button>
+              <button
+                type="button"
+                className={submissionMode === "feedback" ? "submit-button" : ""}
+                onClick={() => {
+                  stopRecording();
+                  clearAudio();
+                  setSubmissionMode("feedback");
+                  setShowPreview(false);
+                  setSuccessMessage("");
+                }}
+              >
+                Whisper to Organizers (Private)
+              </button>
+            </div>
 
-<input
-                    id="guest-display-name"
-                    type="text"
-                    placeholder="How should we address you?"
-                    autoComplete="name"
-                    value={guestName}
-                    onChange={(event) => {
-                      setGuestName(event.target.value);
-                      setSuccess(false);
-                    }}
-                    required
-                  />
+            {submissionMode === "wish" ? (
+              <form className="wish-form" onSubmit={handleSubmitWish}>
+                {!showPreview ? (
+                  <>
+                    <label htmlFor="guest-language">
+                      Language for your wish & voice note
+                    </label>
+                    <select
+                      id="guest-language"
+                      value={guestLanguage}
+                      onChange={(e) => setGuestLanguage(e.target.value)}
+                      style={{
+                        width: "100%",
+                        padding: "0.85rem",
+                        borderRadius: "8px",
+                        marginBottom: "1rem",
+                      }}
+                    >
+                      {GUEST_LANGUAGES.map((lang) => (
+                        <option key={lang.code} value={lang.code}>
+                          {lang.label}
+                        </option>
+                      ))}
+                    </select>
 
-                  <label htmlFor="message">Your message</label>
+                    <label htmlFor="guest-display-name">Your name</label>
+                    <input
+                      id="guest-display-name"
+                      type="text"
+                      placeholder="How should we address you?"
+                      autoComplete="name"
+                      value={guestName}
+                      onChange={(e) => {
+                        setGuestName(e.target.value);
+                        setSuccessMessage("");
+                      }}
+                      required
+                    />
 
-                  <textarea
-                    id="message"
-                    name="message"
-                    placeholder="Write something meaningful..."
-                    rows="5"
-                    maxLength={500}
-                    value={message}
-                    onChange={(event) => {
-                      setMessage(event.target.value);
-                      setSuccess(false);
-                    }}
-                     required
-                  />
+                    <div
+                      className="preview-actions"
+                      style={{ margin: "0.75rem 0" }}
+                    >
+                      <button
+                        type="button"
+                        className={wishType === "text" ? "submit-button" : ""}
+                        onClick={() => {
+                          stopRecording();
+                          clearAudio();
+                          setWishType("text");
+                        }}
+                      >
+                        Write a Wish
+                      </button>
+                      <button
+                        type="button"
+                        className={wishType === "audio" ? "submit-button" : ""}
+                        onClick={() => setWishType("audio")}
+                      >
+                        Record Voice Note
+                      </button>
+                    </div>
 
-                  <div className="character-counter" aria-live="polite">
-                    {message.length} / 500 characters
+                    {wishType === "text" ? (
+                      <>
+                        <label htmlFor="message">Your message</label>
+                        <textarea
+                          id="message"
+                          placeholder="Write something meaningful..."
+                          rows="5"
+                          maxLength={500}
+                          value={message}
+                          onChange={(e) => {
+                            setMessage(e.target.value);
+                            setSuccessMessage("");
+                          }}
+                          required
+                        />
+                        <div className="character-counter">
+                          {message.length} / 500 characters
+                        </div>
+                      </>
+                    ) : (
+                      <div style={{ margin: "1rem 0", textAlign: "center" }}>
+                        {!isRecording && !audioPreviewUrl && (
+                          <button
+                            type="button"
+                            className="submit-button"
+                            onClick={() => startRecording("wish")}
+                          >
+                            Tap to Start Recording (Max 60s)
+                          </button>
+                        )}
+
+                        {isRecording && recordingTarget === "wish" && (
+                          <div>
+                            <p>Recording... {recordingSeconds}s / 60s</p>
+                            <button
+                              type="button"
+                              className="submit-button"
+                              onClick={stopRecording}
+                            >
+                              Stop Recording
+                            </button>
+                          </div>
+                        )}
+
+                        {audioPreviewUrl &&
+                          !isRecording &&
+                          recordingTarget === "wish" && (
+                            <div>
+                              <audio
+                                controls
+                                src={audioPreviewUrl}
+                                style={{
+                                  width: "100%",
+                                  marginBottom: "0.75rem",
+                                }}
+                              />
+                              <button type="button" onClick={clearAudio}>
+                                Re-record Voice Note
+                              </button>
+                            </div>
+                          )}
+
+                        <label
+                          htmlFor="audio-caption"
+                          style={{
+                            display: "block",
+                            marginTop: "1rem",
+                            textAlign: "left",
+                          }}
+                        >
+                          Optional short note (speech-to-text fills text automatically)
+                        </label>
+                        <input
+                          id="audio-caption"
+                          type="text"
+                          placeholder="e.g., Blessing from Uncle David & family"
+                          value={message}
+                          onChange={(e) => setMessage(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="submit-button"
+                      onClick={handlePreview}
+                    >
+                      Preview Your Message
+                    </button>
+                  </>
+                ) : (
+                  <div className="wish-preview">
+                    <p className="eyebrow">
+                      YOUR MESSAGE • {LANG_BADGE[guestLanguage] || "English"}
+                    </p>
+                    <h3>A little something for you</h3>
+                    <p>
+                      <strong>From:</strong> {guestName}
+                    </p>
+                    {wishType === "audio" && audioPreviewUrl && (
+                      <audio
+                        controls
+                        src={audioPreviewUrl}
+                        style={{ width: "100%", margin: "0.75rem 0" }}
+                      />
+                    )}
+                    {message && <p className="preview-message">{message}</p>}
+
+                    <div className="preview-actions">
+                      <button
+                        type="button"
+                        onClick={() => setShowPreview(false)}
+                        disabled={isSubmitting}
+                      >
+                        Edit Message
+                      </button>
+                      <button
+                        type="submit"
+                        className="submit-button"
+                        disabled={isSubmitting}
+                      >
+                        {isSubmitting
+                          ? submitStatusText || "Sending..."
+                          : "Submit Message"}
+                      </button>
+                    </div>
                   </div>
+                )}
 
+                {successMessage && (
+                  <div className="success-message" role="status">
+                    <h3>Thank you for sharing!</h3>
+                    <p>{successMessage}</p>
+                  </div>
+                )}
+              </form>
+            ) : (
+              <form className="wish-form" onSubmit={handleSubmitFeedback}>
+                <label htmlFor="fb-language">
+                  Language for your note or voice report
+                </label>
+                <select
+                  id="fb-language"
+                  value={guestLanguage}
+                  onChange={(e) => setGuestLanguage(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "0.85rem",
+                    borderRadius: "8px",
+                    marginBottom: "1rem",
+                  }}
+                >
+                  {GUEST_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.label}
+                    </option>
+                  ))}
+                </select>
+
+                <label htmlFor="fb-category">What is this about?</label>
+                <select
+                  id="fb-category"
+                  value={feedbackCategory}
+                  onChange={(e) => setFeedbackCategory(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "0.85rem",
+                    borderRadius: "8px",
+                    marginBottom: "1rem",
+                  }}
+                >
+                  <option value="Comfort & Seating">Comfort & Seating</option>
+                  <option value="Food & Refreshments">Food & Refreshments</option>
+                  <option value="Sound & Music">Sound & Music</option>
+                  <option value="Compliment / Praise">Compliment / Praise</option>
+                </select>
+
+                <label htmlFor="table-zone">
+                  Table number or area (optional)
+                </label>
+                <input
+                  id="table-zone"
+                  type="text"
+                  placeholder="e.g., Table 4, Near the entrance"
+                  value={tableZone}
+                  onChange={(e) => setTableZone(e.target.value)}
+                />
+
+                <div
+                  className="preview-actions"
+                  style={{ margin: "0.75rem 0" }}
+                >
                   <button
                     type="button"
-                    className="submit-button"
-                    onClick={handlePreview}
+                    className={
+                      feedbackInputType === "text" ? "submit-button" : ""
+                    }
+                    onClick={() => {
+                      stopRecording();
+                      clearAudio();
+                      setFeedbackInputType("text");
+                    }}
                   >
-                    Preview Your Message
+                    Type Note
                   </button>
-
-                </>
-              ) : (
-
-                <div className="wish-preview">
-                <p className="eyebrow">YOUR MESSAGE</p>
-                <h3>A little something for you</h3>
-
-               <p><strong>From:</strong> {guestName}</p>
-
-              <p className="preview-message">{message}</p>
-
-             <div className="preview-actions">
                   <button
                     type="button"
-                    onClick={() => setShowPreview(false)}
+                    className={
+                      feedbackInputType === "audio" ? "submit-button" : ""
+                    }
+                    onClick={() => setFeedbackInputType("audio")}
                   >
-                    Edit Message
+                    Record Voice Report
                   </button>
-
-            <button type="submit" className="submit-button">
-             Submit Message
-             </button>
-            </div>
-            </div>
-
-            )}
-
-              {success && (
-                <div className="success-message" role="status">
-                  <h3>Thank you for sharing!</h3>
-                  <p>
-                    Your message has been received and is waiting
-                    for the event team to review it. Thank you for
-                    being part of this special moment.
-                </p>
                 </div>
-              )}
-            </form>
+
+                {feedbackInputType === "text" ? (
+                  <>
+                    <label htmlFor="fb-note">
+                      Your private note to the MC / organizers
+                    </label>
+                    <textarea
+                      id="fb-note"
+                      rows="4"
+                      placeholder="Let us know how we can make your experience better right now, or share praise for the team..."
+                      value={feedbackNote}
+                      onChange={(e) => {
+                        setFeedbackNote(e.target.value);
+                        setSuccessMessage("");
+                      }}
+                      required
+                    />
+                  </>
+                ) : (
+                  <div style={{ margin: "1rem 0", textAlign: "center" }}>
+                    {!isRecording && !audioPreviewUrl && (
+                      <button
+                        type="button"
+                        className="submit-button"
+                        onClick={() => startRecording("feedback")}
+                      >
+                        Tap to Record Private Voice Note (Max 60s)
+                      </button>
+                    )}
+
+                    {isRecording && recordingTarget === "feedback" && (
+                      <div>
+                        <p>Recording... {recordingSeconds}s / 60s</p>
+                        <button
+                          type="button"
+                          className="submit-button"
+                          onClick={stopRecording}
+                        >
+                          Stop Recording
+                        </button>
+                      </div>
+                    )}
+
+                    {audioPreviewUrl &&
+                      !isRecording &&
+                      recordingTarget === "feedback" && (
+                        <div>
+                          <audio
+                            controls
+                            src={audioPreviewUrl}
+                            style={{ width: "100%", marginBottom: "0.75rem" }}
+                          />
+                          <button type="button" onClick={clearAudio}>
+                            Re-record Voice Note
+                          </button>
+                        </div>
+                      )}
+
+                    <label
+                      htmlFor="fb-audio-note"
+                      style={{
+                        display: "block",
+                        marginTop: "1rem",
+                        textAlign: "left",
+                      }}
+                    >
+                      Optional short note (speech-to-text fills text automatically)
+                    </label>
+                    <input
+                      id="fb-audio-note"
+                      type="text"
+                      placeholder="e.g., Audio clip about Table 6 seating"
+                      value={feedbackNote}
+                      onChange={(e) => setFeedbackNote(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "0.5rem",
+                    margin: "0.75rem 0 1.25rem",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={isUrgent}
+                    onChange={(e) => setIsUrgent(e.target.checked)}
+                    style={{ width: "auto" }}
+                  />
+                  Needs immediate attention during the event
+                </label>
+
+                <button
+                  type="submit"
+                  className="submit-button"
+                  disabled={isSubmitting}
+                >
+                  {isSubmitting
+                    ? submitStatusText || "Sending..."
+                    : "Send Privately to Organizers"}
+                </button>
+
+                {successMessage && (
+                  <div className="success-message" role="status">
+                    <h3>Note Received</h3>
+                    <p>{successMessage}</p>
+                  </div>
+                )}
+              </form>
+            )}
           </section>
         </main>
       )}
@@ -672,7 +1808,6 @@ function App() {
       <footer>
         <p>VowMemories © 2026. Made for meaningful moments.</p>
       </footer>
-
     </div>
   );
 }
