@@ -47,6 +47,13 @@ function parseLanguagePrefix(rawText) {
   return { lang: "en", body: rawText };
 }
 
+function normalizeHttpUrl(rawUrl) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
 function App() {
   const path = window.location.pathname;
   const isMC = path === "/mc";
@@ -100,6 +107,14 @@ function App() {
   const [wishes, setWishes] = useState([]);
   const [feedbackList, setFeedbackList] = useState([]);
 
+  // Photographer & Event Gallery state
+  const [galleryUrl, setGalleryUrl] = useState("");
+  const [galleryInput, setGalleryInput] = useState("");
+  const [showPhotoQrOnScreen, setShowPhotoQrOnScreen] = useState(false);
+  const [isSavingGallery, setIsSavingGallery] = useState(false);
+  const [galleryStatusMessage, setGalleryStatusMessage] = useState("");
+  const [galleryCopied, setGalleryCopied] = useState(false);
+
   const [aiStory, setAiStory] = useState("");
   const [isGeneratingStory, setIsGeneratingStory] = useState(false);
 
@@ -108,7 +123,7 @@ function App() {
   const [isPaused, setIsPaused] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [selectedTheme, setSelectedTheme] = useState("classic");
-  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "qr"
+  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "qr" | "photos"
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const slideshowAudioRef = useRef(null);
@@ -123,6 +138,7 @@ function App() {
   const approvedWishes = wishes.filter((w) => w.approved === true);
   const pendingWishes = wishes.filter((w) => w.approved !== true);
   const unresolvedFeedback = feedbackList.filter((f) => !f.resolved);
+  const activeGalleryUrl = normalizeHttpUrl(galleryUrl);
 
   const currentWish =
     approvedWishes.length > 0
@@ -146,6 +162,13 @@ function App() {
     navigator.clipboard?.writeText(generatedQrUrl);
     setQrCopied(true);
     setTimeout(() => setQrCopied(false), 2500);
+  }
+
+  function handleCopyGalleryLink() {
+    if (!activeGalleryUrl) return;
+    navigator.clipboard?.writeText(activeGalleryUrl);
+    setGalleryCopied(true);
+    setTimeout(() => setGalleryCopied(false), 2500);
   }
 
   function handleUnlock(event, role) {
@@ -190,6 +213,63 @@ function App() {
       .select("*")
       .order("created_at", { ascending: false });
     if (fbData) setFeedbackList(fbData);
+
+    const { data: settingsData } = await supabase
+      .from("event_settings")
+      .select("gallery_url")
+      .eq("id", 1)
+      .maybeSingle();
+    if (settingsData) {
+      const savedUrl = settingsData.gallery_url || "";
+      setGalleryUrl(savedUrl);
+      setGalleryInput((prev) => (prev ? prev : savedUrl));
+    }
+  }
+
+  async function handleSaveGalleryLink(event) {
+    event.preventDefault();
+    const cleanedUrl = normalizeHttpUrl(galleryInput);
+
+    if (cleanedUrl) {
+      try {
+        new URL(cleanedUrl);
+      } catch {
+        window.alert("Please enter a valid photo album link (e.g., https://photos.app.goo.gl/...).");
+        return;
+      }
+    }
+
+    setIsSavingGallery(true);
+    setGalleryStatusMessage("");
+    try {
+      const { error } = await supabase.from("event_settings").upsert(
+        {
+          id: 1,
+          gallery_url: cleanedUrl,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "id" }
+      );
+      if (error) throw error;
+
+      setGalleryUrl(cleanedUrl);
+      setGalleryInput(cleanedUrl);
+      if (!cleanedUrl) setShowPhotoQrOnScreen(false);
+      setGalleryStatusMessage(
+        cleanedUrl
+          ? "Photographer photo link is now live for all guests!"
+          : "Photo gallery link cleared."
+      );
+      await fetchAll();
+    } catch (err) {
+      console.error("Save gallery link failed:", err);
+      window.alert(
+        err?.message ||
+          "Could not save photo link. Make sure the event_settings table is created in Supabase."
+      );
+    } finally {
+      setIsSavingGallery(false);
+    }
   }
 
   useEffect(() => {
@@ -205,6 +285,11 @@ function App() {
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "event_feedback" },
+        () => fetchAll()
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "event_settings" },
         () => fetchAll()
       )
       .subscribe();
@@ -605,6 +690,15 @@ useEffect(() => {
               <a href="#home">Home</a>
               <a href="#how-it-works">How it works</a>
               <a href="#send-wish">Share a Wish</a>
+              {activeGalleryUrl && (
+                <a
+                  href={activeGalleryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Event Photos
+                </a>
+              )}
             </>
           )}
           <a href="/keepsake">Couple's Vault</a>
@@ -702,7 +796,33 @@ useEffect(() => {
             </div>
 
             <div className="slideshow-card">
-              {currentWish && parsedCurrentWish ? (
+              {showPhotoQrOnScreen && activeGalleryUrl ? (
+                <div style={{ textAlign: "center" }}>
+                  <p className="wish-label">OFFICIAL PHOTOGRAPHER ALBUM</p>
+                  <h3>Scan for Event Photos</h3>
+                  <span className="wish-divider"></span>
+                  <div
+                    style={{
+                      display: "inline-block",
+                      padding: "0.85rem",
+                      background: "#ffffff",
+                      borderRadius: "12px",
+                      margin: "0.5rem auto",
+                    }}
+                  >
+                    <QRCodeSVG
+                      value={activeGalleryUrl}
+                      size={185}
+                      level="H"
+                      fgColor="#3f1722"
+                      bgColor="#ffffff"
+                    />
+                  </div>
+                  <p className="slideshow-message">
+                    Open your camera to view and download your event photos.
+                  </p>
+                </div>
+              ) : currentWish && parsedCurrentWish ? (
                 <>
                   <p className="wish-label">
                     {currentWish.wish_type === "audio"
@@ -812,6 +932,16 @@ useEffect(() => {
                     <span>Next</span>
                   </button>
 
+                  {activeGalleryUrl && (
+                    <button
+                      type="button"
+                      className="slide-control"
+                      onClick={() => setShowPhotoQrOnScreen((prev) => !prev)}
+                    >
+                      {showPhotoQrOnScreen ? "Back to Wishes" : "Show Photo QR"}
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
@@ -844,7 +974,7 @@ useEffect(() => {
               <h2>MC & Organizer Dashboard</h2>
               <p>
                 Approve public wishes for the screen, handle private guest
-                comfort notes, or print table QR cards.
+                comfort notes, share photographer photos, or print table QR cards.
               </p>
               <button
                 type="button"
@@ -891,6 +1021,13 @@ useEffect(() => {
                 onClick={() => setMcTab("pulse")}
               >
                 Whisper to MC Pulse ({unresolvedFeedback.length})
+              </button>
+              <button
+                type="button"
+                className={mcTab === "photos" ? "submit-button" : ""}
+                onClick={() => setMcTab("photos")}
+              >
+                Event Photos {activeGalleryUrl ? "(Live)" : ""}
               </button>
               <button
                 type="button"
@@ -1037,6 +1174,144 @@ useEffect(() => {
                     );
                   })
                 )}
+              </div>
+            )}
+
+            {mcTab === "photos" && (
+              <div className="pending-section">
+                <h3>Photographer & Event Photo Link</h3>
+                <p>
+                  Paste the photographer's Google Drive, Google Photos, Pixieset,
+                  or Dropbox album link so every attendee can browse and
+                  download their photos before leaving.
+                </p>
+
+                <form
+                  className="wish-form"
+                  style={{ maxWidth: "540px", margin: "1.25rem auto" }}
+                  onSubmit={handleSaveGalleryLink}
+                >
+                  <label htmlFor="photographer-gallery-url">
+                    Photographer Photo Album URL
+                  </label>
+                  <input
+                    id="photographer-gallery-url"
+                    type="url"
+                    placeholder="https://photos.app.goo.gl/... or Google Drive link"
+                    value={galleryInput}
+                    onChange={(e) => {
+                      setGalleryInput(e.target.value);
+                      setGalleryStatusMessage("");
+                    }}
+                  />
+
+                  <div
+                    className="preview-actions"
+                    style={{ marginTop: "0.75rem", flexWrap: "wrap" }}
+                  >
+                    <button
+                      type="submit"
+                      className="submit-button"
+                      disabled={isSavingGallery}
+                    >
+                      {isSavingGallery ? "Saving Link..." : "Save Photo Link"}
+                    </button>
+
+                    {activeGalleryUrl && (
+                      <>
+                        <button type="button" onClick={handleCopyGalleryLink}>
+                          {galleryCopied ? "✓ Photo Link Copied!" : "Copy Photo Link"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowPhotoQrOnScreen((prev) => !prev)}
+                        >
+                          {showPhotoQrOnScreen
+                            ? "Hide QR on Live Screen"
+                            : "Show QR on Live Screen"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setGalleryInput("");
+                            setGalleryUrl("");
+                            setShowPhotoQrOnScreen(false);
+                            await supabase
+                              .from("event_settings")
+                              .upsert(
+                                {
+                                  id: 1,
+                                  gallery_url: "",
+                                  updated_at: new Date().toISOString(),
+                                },
+                                { onConflict: "id" }
+                              );
+                            setGalleryStatusMessage("Photo gallery link cleared.");
+                          }}
+                        >
+                          Clear Link
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {galleryStatusMessage && (
+                    <div
+                      className="success-message"
+                      role="status"
+                      style={{ marginTop: "1rem" }}
+                    >
+                      <p>{galleryStatusMessage}</p>
+                    </div>
+                  )}
+
+                  {activeGalleryUrl && (
+                    <div
+                      style={{
+                        background: "#ffffff",
+                        border: "2px solid #e7ddd3",
+                        borderRadius: "16px",
+                        padding: "1.5rem",
+                        textAlign: "center",
+                        marginTop: "1.25rem",
+                      }}
+                    >
+                      <p className="eyebrow" style={{ marginBottom: "0.35rem" }}>
+                        GUEST PHOTO DOWNLOAD QR
+                      </p>
+                      <div
+                        style={{
+                          display: "inline-block",
+                          padding: "0.85rem",
+                          background: "#ffffff",
+                          borderRadius: "12px",
+                        }}
+                      >
+                        <QRCodeSVG
+                          value={activeGalleryUrl}
+                          size={190}
+                          level="H"
+                          fgColor="#3f1722"
+                          bgColor="#ffffff"
+                        />
+                      </div>
+                      <p style={{ marginTop: "0.75rem", fontSize: "0.95rem" }}>
+                        Guests can tap <strong>Event Photos</strong> on the app or
+                        scan this QR code to open the album.
+                      </p>
+                      <small
+                        style={{
+                          display: "block",
+                          marginTop: "0.35rem",
+                          wordBreak: "break-all",
+                          opacity: 0.75,
+                        }}
+                      >
+                        {activeGalleryUrl}
+                      </small>
+                    </div>
+                  )}
+                </form>
               </div>
             )}
 
@@ -1314,9 +1589,20 @@ useEffect(() => {
               <a href="#send-wish" className="primary-button">
                 Leave a Message
               </a>
-              <a href="#how-it-works" className="secondary-button">
-                Discover VowMemories
-              </a>
+              {activeGalleryUrl ? (
+                <a
+                  href={activeGalleryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="secondary-button"
+                >
+                  View & Download Event Photos
+                </a>
+              ) : (
+                <a href="#how-it-works" className="secondary-button">
+                  Discover VowMemories
+                </a>
+              )}
             </div>
             <div className="hero-note">
               <span></span>A guestbook for messages, voice memories, and
@@ -1368,6 +1654,32 @@ useEffect(() => {
               Choose whether to send a public celebration wish or a private note
               to the event team.
             </p>
+
+            {activeGalleryUrl && (
+              <div
+                style={{
+                  maxWidth: "520px",
+                  margin: "0 auto 1.5rem",
+                  padding: "1rem 1.25rem",
+                  borderRadius: "12px",
+                  border: "1px solid #e7ddd3",
+                  background: "#fdfbf7",
+                  textAlign: "center",
+                }}
+              >
+                <p style={{ marginBottom: "0.65rem", fontWeight: 500 }}>
+                  Looking for photos from today's celebration?
+                </p>
+                <a
+                  href={activeGalleryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="secondary-button"
+                >
+                  Open Photographer Photo Gallery
+                </a>
+              </div>
+            )}
 
             <div
               className="preview-actions"
@@ -1729,7 +2041,10 @@ useEffect(() => {
                           <audio
                             controls
                             src={audioPreviewUrl}
-                            style={{ width: "100%", marginBottom: "0.75rem" }}
+                            style={{
+                              width: "100%",
+                              marginBottom: "0.75rem",
+                            }}
                           />
                           <button type="button" onClick={clearAudio}>
                             Re-record Voice Note
