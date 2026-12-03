@@ -123,7 +123,7 @@ function App() {
   const [isPaused, setIsPaused] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [selectedTheme, setSelectedTheme] = useState("classic");
-  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "qr" | "photos"
+  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "photos" | "qr"
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const slideshowAudioRef = useRef(null);
@@ -234,7 +234,9 @@ function App() {
       try {
         new URL(cleanedUrl);
       } catch {
-        window.alert("Please enter a valid photo album link (e.g., https://photos.app.goo.gl/...).");
+        window.alert(
+          "Please enter a valid photo album link (e.g., https://photos.app.goo.gl/...)."
+        );
         return;
       }
     }
@@ -257,7 +259,7 @@ function App() {
       if (!cleanedUrl) setShowPhotoQrOnScreen(false);
       setGalleryStatusMessage(
         cleanedUrl
-          ? "Photographer photo link is now live for all guests!"
+          ? "Photographer photo link is now live for guests and the couple!"
           : "Photo gallery link cleared."
       );
       await fetchAll();
@@ -466,7 +468,8 @@ function App() {
     } catch (error) {
       console.error("Submit wish failed:", error);
       window.alert(
-        error?.message || "Could not send wish. Check your connection and try again."
+        error?.message ||
+          "Could not send wish. Check your connection and try again."
       );
     } finally {
       setIsSubmitting(false);
@@ -625,38 +628,45 @@ function App() {
     setCurrentWishIndex((prev) => (prev + 1) % approvedWishes.length);
   }
 
- function handleToggleSlideshowPause() {
-  const nextPaused = !isPaused;
-  setIsPaused(nextPaused);
+  function handleToggleSlideshowPause() {
+    const nextPaused = !isPaused;
+    setIsPaused(nextPaused);
+    setAutoplayBlocked(false);
 
-  if (nextPaused && slideshowAudioRef.current) {
-    slideshowAudioRef.current.pause();
+    if (slideshowAudioRef.current) {
+      if (nextPaused) {
+        slideshowAudioRef.current.pause();
+      } else if (isCurrentSlideAudio) {
+        slideshowAudioRef.current.play().catch(() => {
+          setAutoplayBlocked(true);
+        });
+      }
+    }
   }
-}
 
+  useEffect(() => {
+    clearTimeout(audioEndTimeoutRef.current);
+    setIsAudioPlaying(false);
 
-useEffect(() => {
-  clearTimeout(audioEndTimeoutRef.current);
-  setIsAudioPlaying(false);
+    if (!isMC || !mcUnlocked || isPaused || !isCurrentSlideAudio) {
+      return;
+    }
 
-  const audioEl = slideshowAudioRef.current;
+    const audioEl = slideshowAudioRef.current;
+    if (!audioEl) return;
 
-  if (audioEl) {
-    audioEl.pause();
     audioEl.currentTime = 0;
-  }
-}, [currentWish?.id, isMC, mcUnlocked, isPaused, isCurrentSlideAudio]);
-
-useEffect(() => {
-  if (!isMC || !mcUnlocked || isPaused || !isCurrentSlideAudio) {
-    return;
-  }
-
-  const audioEl = slideshowAudioRef.current;
-  if (!audioEl) return;
-
-  // Keep the existing audio playback logic here if you have additional code
-}, [currentWish?.id, isMC, mcUnlocked, isPaused, isCurrentSlideAudio]);
+    const playPromise = audioEl.play();
+    if (playPromise !== undefined) {
+      playPromise
+        .then(() => {
+          setAutoplayBlocked(false);
+        })
+        .catch(() => {
+          setAutoplayBlocked(true);
+        });
+    }
+  }, [currentWish?.id, isMC, mcUnlocked, isPaused, isCurrentSlideAudio]);
 
   useEffect(() => {
     if (isPaused || approvedWishes.length <= 1) return;
@@ -708,10 +718,16 @@ useEffect(() => {
 
       {/* ==================== 1. MC & ORGANIZER CONSOLE (/mc) ==================== */}
       {isMC && !mcUnlocked && (
-        <main className="wish-section" style={{ minHeight: "75vh", paddingTop: "4rem" }}>
+        <main
+          className="wish-section"
+          style={{ minHeight: "75vh", paddingTop: "4rem" }}
+        >
           <p className="eyebrow">RESTRICTED ACCESS</p>
           <h2>MC & Organizer Console</h2>
-          <p>Enter the event staff PIN to manage live wishes and private guest alerts.</p>
+          <p>
+            Enter the event staff PIN to manage live wishes and private guest
+            alerts.
+          </p>
 
           <form
             className="wish-form"
@@ -732,12 +748,17 @@ useEffect(() => {
               required
             />
             {pinError && (
-              <p style={{ color: "#b91c1c", marginBottom: "0.75rem" }}>{pinError}</p>
+              <p style={{ color: "#b91c1c", marginBottom: "0.75rem" }}>
+                {pinError}
+              </p>
             )}
             <button type="submit" className="submit-button">
               Unlock MC Console
             </button>
-            <p style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}>
+            <p
+              style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}
+            >
+              Default demo PIN: <strong>{MC_PIN}</strong>
             </p>
           </form>
         </main>
@@ -838,7 +859,8 @@ useEffect(() => {
                       <audio
                         key={currentWish.id}
                         ref={slideshowAudioRef}
-                        controls                    
+                        controls
+                        autoPlay={!isPaused}
                         src={currentWish.audio_url}
                         style={{ width: "100%" }}
                         onPlay={() => {
@@ -880,7 +902,9 @@ useEffect(() => {
                       )}
                     </div>
                   ) : (
-                    <p className="slideshow-message">"{parsedCurrentWish.body}"</p>
+                    <p className="slideshow-message">
+                      "{parsedCurrentWish.body}"
+                    </p>
                   )}
                 </>
               ) : (
@@ -911,7 +935,7 @@ useEffect(() => {
                     onClick={showPreviousWish}
                     disabled={approvedWishes.length === 0}
                   >
-                    <span>Previous</span>
+                    <span>← Previous</span>
                   </button>
 
                   <button
@@ -920,7 +944,7 @@ useEffect(() => {
                     onClick={handleToggleSlideshowPause}
                     disabled={approvedWishes.length === 0}
                   >
-                    <span>{isPaused ? "▶ Resume" : "Pause"}</span>
+                    <span>{isPaused ? "▶ Resume" : "Ⅱ Pause"}</span>
                   </button>
 
                   <button
@@ -929,7 +953,7 @@ useEffect(() => {
                     onClick={showNextWish}
                     disabled={approvedWishes.length === 0}
                   >
-                    <span>Next</span>
+                    <span>Next →</span>
                   </button>
 
                   {activeGalleryUrl && (
@@ -946,7 +970,8 @@ useEffect(() => {
                     type="button"
                     onClick={() => {
                       const display = document.getElementById("live-display");
-                      if (display?.requestFullscreen) display.requestFullscreen();
+                      if (display?.requestFullscreen)
+                        display.requestFullscreen();
                     }}
                   >
                     <span>⛶</span> Full Screen
@@ -974,7 +999,8 @@ useEffect(() => {
               <h2>MC & Organizer Dashboard</h2>
               <p>
                 Approve public wishes for the screen, handle private guest
-                comfort notes, share photographer photos, or print table QR cards.
+                comfort notes, share photographer photos, or print table QR
+                cards.
               </p>
               <button
                 type="button"
@@ -1020,7 +1046,7 @@ useEffect(() => {
                 className={mcTab === "pulse" ? "submit-button" : ""}
                 onClick={() => setMcTab("pulse")}
               >
-                Whisper to MC Pulse ({unresolvedFeedback.length})
+                Whisper-to-MC Pulse ({unresolvedFeedback.length})
               </button>
               <button
                 type="button"
@@ -1052,8 +1078,11 @@ useEffect(() => {
                           <h4>
                             {wish.guest_name}{" "}
                             <small>
-                              ({wish.wish_type === "audio" ? "Voice Note" : "Written"} •{" "}
-                              {LANG_BADGE[parsed.lang] || "English"})
+                              (
+                              {wish.wish_type === "audio"
+                                ? "Voice Note"
+                                : "Written"}{" "}
+                              • {LANG_BADGE[parsed.lang] || "English"})
                             </small>
                           </h4>
 
@@ -1161,7 +1190,7 @@ useEffect(() => {
                               Mark Handled
                             </button>
                           ) : (
-                            <small>Handled by organizers</small>
+                            <small>✓ Handled by organizers</small>
                           )}
                           <button
                             type="button"
@@ -1182,8 +1211,8 @@ useEffect(() => {
                 <h3>Photographer & Event Photo Link</h3>
                 <p>
                   Paste the photographer's Google Drive, Google Photos, Pixieset,
-                  or Dropbox album link so every attendee can browse and
-                  download their photos before leaving.
+                  or Dropbox album link so every attendee and the couple can
+                  browse and download their photos.
                 </p>
 
                 <form
@@ -1220,11 +1249,15 @@ useEffect(() => {
                     {activeGalleryUrl && (
                       <>
                         <button type="button" onClick={handleCopyGalleryLink}>
-                          {galleryCopied ? "✓ Photo Link Copied!" : "Copy Photo Link"}
+                          {galleryCopied
+                            ? "✓ Photo Link Copied!"
+                            : "Copy Photo Link"}
                         </button>
                         <button
                           type="button"
-                          onClick={() => setShowPhotoQrOnScreen((prev) => !prev)}
+                          onClick={() =>
+                            setShowPhotoQrOnScreen((prev) => !prev)
+                          }
                         >
                           {showPhotoQrOnScreen
                             ? "Hide QR on Live Screen"
@@ -1236,17 +1269,17 @@ useEffect(() => {
                             setGalleryInput("");
                             setGalleryUrl("");
                             setShowPhotoQrOnScreen(false);
-                            await supabase
-                              .from("event_settings")
-                              .upsert(
-                                {
-                                  id: 1,
-                                  gallery_url: "",
-                                  updated_at: new Date().toISOString(),
-                                },
-                                { onConflict: "id" }
-                              );
-                            setGalleryStatusMessage("Photo gallery link cleared.");
+                            await supabase.from("event_settings").upsert(
+                              {
+                                id: 1,
+                                gallery_url: "",
+                                updated_at: new Date().toISOString(),
+                              },
+                              { onConflict: "id" }
+                            );
+                            setGalleryStatusMessage(
+                              "Photo gallery link cleared."
+                            );
                           }}
                         >
                           Clear Link
@@ -1276,7 +1309,10 @@ useEffect(() => {
                         marginTop: "1.25rem",
                       }}
                     >
-                      <p className="eyebrow" style={{ marginBottom: "0.35rem" }}>
+                      <p
+                        className="eyebrow"
+                        style={{ marginBottom: "0.35rem" }}
+                      >
                         GUEST PHOTO DOWNLOAD QR
                       </p>
                       <div
@@ -1296,8 +1332,8 @@ useEffect(() => {
                         />
                       </div>
                       <p style={{ marginTop: "0.75rem", fontSize: "0.95rem" }}>
-                        Guests can tap <strong>Event Photos</strong> on the app or
-                        scan this QR code to open the album.
+                        Guests can tap <strong>Event Photos</strong> on the app
+                        or scan this QR code to open the album.
                       </p>
                       <small
                         style={{
@@ -1378,10 +1414,7 @@ useEffect(() => {
                       margin: "1rem 0",
                     }}
                   >
-                    <p
-                      className="eyebrow"
-                      style={{ marginBottom: "0.35rem" }}
-                    >
+                    <p className="eyebrow" style={{ marginBottom: "0.35rem" }}>
                       VOWMEMORIES GUESTBOOK
                     </p>
                     <h3 style={{ marginBottom: "0.25rem" }}>
@@ -1456,10 +1489,16 @@ useEffect(() => {
 
       {/* ==================== 2. COUPLE'S KEEPSAKE VAULT (/keepsake) ==================== */}
       {isKeepsake && !coupleUnlocked && (
-        <main className="wish-section" style={{ minHeight: "75vh", paddingTop: "4rem" }}>
+        <main
+          className="wish-section"
+          style={{ minHeight: "75vh", paddingTop: "4rem" }}
+        >
           <p className="eyebrow">PRIVATE KEEPSAKE</p>
           <h2>Bride & Groom Memory Vault</h2>
-          <p>Enter the couple's PIN to read and listen to all saved wedding memories.</p>
+          <p>
+            Enter the couple's PIN to read and listen to all saved wedding
+            memories.
+          </p>
 
           <form
             className="wish-form"
@@ -1480,13 +1519,17 @@ useEffect(() => {
               required
             />
             {pinError && (
-              <p style={{ color: "#b91c1c", marginBottom: "0.75rem" }}>{pinError}</p>
+              <p style={{ color: "#b91c1c", marginBottom: "0.75rem" }}>
+                {pinError}
+              </p>
             )}
             <button type="submit" className="submit-button">
               Open Keepsake Vault
             </button>
-            <p style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}>
-              Enter the 4-digit PIN to access your private keepsake vault.
+            <p
+              style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}
+            >
+              Default demo PIN: <strong>{COUPLE_PIN}</strong>
             </p>
           </form>
         </main>
@@ -1498,8 +1541,8 @@ useEffect(() => {
             <p className="eyebrow">FOREVER ARCHIVE</p>
             <h2>Bride & Groom Keepsake Book</h2>
             <p>
-              Every approved written note and voice recording shared on your
-              special day.
+              Every approved written note, voice recording, and official
+              photographer album from your special day.
             </p>
             <div
               className="preview-actions"
@@ -1519,6 +1562,16 @@ useEffect(() => {
                   ? "Crafting AI Foreword..."
                   : "Generate AI Celebration Story"}
               </button>
+              {activeGalleryUrl && (
+                <a
+                  href={activeGalleryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="secondary-button"
+                >
+                  Open Photographer Photo Gallery
+                </a>
+              )}
               <button type="button" onClick={() => window.print()}>
                 Save / Print Memory Book
               </button>
@@ -1539,7 +1592,9 @@ useEffect(() => {
             >
               <p className="eyebrow">AI KEEPSAKE FOREWORD</p>
               <h3>The Story of Your Celebration</h3>
-              <p style={{ whiteSpace: "pre-line", lineHeight: 1.7 }}>{aiStory}</p>
+              <p style={{ whiteSpace: "pre-line", lineHeight: 1.7 }}>
+                {aiStory}
+              </p>
             </div>
           )}
 
@@ -1583,7 +1638,8 @@ useEffect(() => {
             </h1>
             <p className="hero-description">
               Leave a written wish, record a voice blessing in your preferred
-              language, or send a quiet note to the event organizers in real time.
+              language, or send a quiet note to the event organizers in real
+              time.
             </p>
             <div className="hero-buttons">
               <a href="#send-wish" className="primary-button">
@@ -1846,7 +1902,8 @@ useEffect(() => {
                             textAlign: "left",
                           }}
                         >
-                          Optional short note (speech-to-text fills text automatically)
+                          Optional short note (speech-to-text fills text
+                          automatically)
                         </label>
                         <input
                           id="audio-caption"
@@ -1948,9 +2005,13 @@ useEffect(() => {
                   }}
                 >
                   <option value="Comfort & Seating">Comfort & Seating</option>
-                  <option value="Food & Refreshments">Food & Refreshments</option>
+                  <option value="Food & Refreshments">
+                    Food & Refreshments
+                  </option>
                   <option value="Sound & Music">Sound & Music</option>
-                  <option value="Compliment / Praise">Compliment / Praise</option>
+                  <option value="Compliment / Praise">
+                    Compliment / Praise
+                  </option>
                 </select>
 
                 <label htmlFor="table-zone">
@@ -2060,7 +2121,8 @@ useEffect(() => {
                         textAlign: "left",
                       }}
                     >
-                      Optional short note (speech-to-text fills text automatically)
+                      Optional short note (speech-to-text fills text
+                      automatically)
                     </label>
                     <input
                       id="fb-audio-note"
