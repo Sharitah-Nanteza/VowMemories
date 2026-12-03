@@ -82,6 +82,13 @@ Guests can preview their messages before submitting them. The MC has a separate 
 5. Edit it if necessary.
 6. Submit your wish.
 
+### Accessing the Guestbook
+
+Guests can access VowMemories through the live website or by scanning a QR code that directs them to the guest page.
+
+**Guest Website:** https://vow-memories.vercel.app/
+
+The QR code provides a quick and convenient way for wedding guests to open the digital guestbook using their smartphones.
 ### For the MC
 
 1. Open the MC page using `/mc`.

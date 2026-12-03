@@ -540,45 +540,38 @@ function App() {
     setCurrentWishIndex((prev) => (prev + 1) % approvedWishes.length);
   }
 
-  function handleToggleSlideshowPause() {
-    const nextPaused = !isPaused;
-    setIsPaused(nextPaused);
-    setAutoplayBlocked(false);
+ function handleToggleSlideshowPause() {
+  const nextPaused = !isPaused;
+  setIsPaused(nextPaused);
 
-    if (slideshowAudioRef.current) {
-      if (nextPaused) {
-        slideshowAudioRef.current.pause();
-      } else if (isCurrentSlideAudio) {
-        slideshowAudioRef.current.play().catch(() => {
-          setAutoplayBlocked(true);
-        });
-      }
-    }
+  if (nextPaused && slideshowAudioRef.current) {
+    slideshowAudioRef.current.pause();
+  }
+}
+
+
+useEffect(() => {
+  clearTimeout(audioEndTimeoutRef.current);
+  setIsAudioPlaying(false);
+
+  const audioEl = slideshowAudioRef.current;
+
+  if (audioEl) {
+    audioEl.pause();
+    audioEl.currentTime = 0;
+  }
+}, [currentWish?.id, isMC, mcUnlocked, isPaused, isCurrentSlideAudio]);
+
+useEffect(() => {
+  if (!isMC || !mcUnlocked || isPaused || !isCurrentSlideAudio) {
+    return;
   }
 
-  useEffect(() => {
-    clearTimeout(audioEndTimeoutRef.current);
-    setIsAudioPlaying(false);
+  const audioEl = slideshowAudioRef.current;
+  if (!audioEl) return;
 
-    if (!isMC || !mcUnlocked || isPaused || !isCurrentSlideAudio) {
-      return;
-    }
-
-    const audioEl = slideshowAudioRef.current;
-    if (!audioEl) return;
-
-    audioEl.currentTime = 0;
-    const playPromise = audioEl.play();
-    if (playPromise !== undefined) {
-      playPromise
-        .then(() => {
-          setAutoplayBlocked(false);
-        })
-        .catch(() => {
-          setAutoplayBlocked(true);
-        });
-    }
-  }, [currentWish?.id, isMC, mcUnlocked, isPaused, isCurrentSlideAudio]);
+  // Keep the existing audio playback logic here if you have additional code
+}, [currentWish?.id, isMC, mcUnlocked, isPaused, isCurrentSlideAudio]);
 
   useEffect(() => {
     if (isPaused || approvedWishes.length <= 1) return;
@@ -651,7 +644,6 @@ function App() {
               Unlock MC Console
             </button>
             <p style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}>
-              Default demo PIN: <strong>{MC_PIN}</strong>
             </p>
           </form>
         </main>
@@ -726,8 +718,7 @@ function App() {
                       <audio
                         key={currentWish.id}
                         ref={slideshowAudioRef}
-                        controls
-                        autoPlay={!isPaused}
+                        controls                    
                         src={currentWish.audio_url}
                         style={{ width: "100%" }}
                         onPlay={() => {
@@ -800,7 +791,7 @@ function App() {
                     onClick={showPreviousWish}
                     disabled={approvedWishes.length === 0}
                   >
-                    <span>← Previous</span>
+                    <span>Previous</span>
                   </button>
 
                   <button
@@ -809,7 +800,7 @@ function App() {
                     onClick={handleToggleSlideshowPause}
                     disabled={approvedWishes.length === 0}
                   >
-                    <span>{isPaused ? "▶ Resume" : "Ⅱ Pause"}</span>
+                    <span>{isPaused ? "▶ Resume" : "Pause"}</span>
                   </button>
 
                   <button
@@ -818,7 +809,7 @@ function App() {
                     onClick={showNextWish}
                     disabled={approvedWishes.length === 0}
                   >
-                    <span>Next →</span>
+                    <span>Next</span>
                   </button>
 
                   <button
@@ -899,7 +890,7 @@ function App() {
                 className={mcTab === "pulse" ? "submit-button" : ""}
                 onClick={() => setMcTab("pulse")}
               >
-                Whisper-to-MC Pulse ({unresolvedFeedback.length})
+                Whisper to MC Pulse ({unresolvedFeedback.length})
               </button>
               <button
                 type="button"
@@ -1033,7 +1024,7 @@ function App() {
                               Mark Handled
                             </button>
                           ) : (
-                            <small>✓ Handled by organizers</small>
+                            <small>Handled by organizers</small>
                           )}
                           <button
                             type="button"
@@ -1220,7 +1211,7 @@ function App() {
               Open Keepsake Vault
             </button>
             <p style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}>
-              Default demo PIN: <strong>{COUPLE_PIN}</strong>
+              Enter the 4-digit PIN to access your private keepsake vault.
             </p>
           </form>
         </main>
