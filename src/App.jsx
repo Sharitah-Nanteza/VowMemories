@@ -755,11 +755,6 @@ function App() {
             <button type="submit" className="submit-button">
               Unlock MC Console
             </button>
-            <p
-              style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}
-            >
-              Default demo PIN: <strong>{MC_PIN}</strong>
-            </p>
           </form>
         </main>
       )}
@@ -1526,11 +1521,6 @@ function App() {
             <button type="submit" className="submit-button">
               Open Keepsake Vault
             </button>
-            <p
-              style={{ marginTop: "0.75rem", fontSize: "0.85rem", opacity: 0.75 }}
-            >
-              Default demo PIN: <strong>{COUPLE_PIN}</strong>
-            </p>
           </form>
         </main>
       )}
