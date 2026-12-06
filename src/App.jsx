@@ -9,6 +9,9 @@ import "./App.css";
 
 const MC_PIN = import.meta.env.VITE_MC_PIN || "1234";
 const COUPLE_PIN = import.meta.env.VITE_COUPLE_PIN || "2026";
+const BAGGA_API_URL = (
+  import.meta.env.VITE_BAGGA_API_URL || "http://127.0.0.1:5000"
+).replace(/\/+$/, "");
 
 const GUEST_LANGUAGES = [
   { code: "lg", label: "Luganda" },
@@ -28,6 +31,63 @@ const LANG_BADGE = {
   sw: "Kiswahili",
   fr: "French",
   en: "English",
+};
+
+const MANAGER_UI_TEXT = {
+  en: {
+    eyebrow: "BAGGA EVENT COMMAND CENTER",
+    title: "Bagga Organizer & MC Console",
+    subtitle:
+      "Moderate live wishes, monitor Venue Health, triage private & USSD notes, send SMS replies or broadcasts, share photos, or export the Post-Event PDF Report.",
+    lockBtn: "Lock Console",
+    pdfBtn: "Export Post-Event Report (PDF)",
+    pendingMetric: "Wishes Awaiting Approval",
+    liveMetric: "Live on Screen",
+    healthMetric: "Venue Health Index",
+    audienceMetric: "Captured Audience",
+    tabWishes: "Guest Wishes",
+    tabPulse: "Triage & Whispers",
+    tabAudience: "Audience & SMS",
+    tabPhotos: "Event Photos",
+    tabQr: "Guest QR Code",
+    langLabel: "Dashboard Language:",
+  },
+  lg: {
+    eyebrow: "EKITONGOLE KY'EMIKOLO KYA BAGGA",
+    title: "Akaboozi k'Abateesiteesi n'aba MC aba Bagga",
+    subtitle:
+      "Kkiriza obubaka obulabika ku lutimbe, genda mu maaso n'obulamu bw'ekifo, tunula mu bubaka obw'ekyama, sindika SMS, era fulumya alipoota ya PDF.",
+    lockBtn: "Siba Akaboozi",
+    pdfBtn: "Fulumya Alipoota (PDF)",
+    pendingMetric: "Obubaka obulinda okukkirizibwa",
+    liveMetric: "Obuli ku lutimbe",
+    healthMetric: "Obulamu bw'Ekifo (Health)",
+    audienceMetric: "Abagenyi abawandiikiddwa",
+    tabWishes: "Obubaka bw'Abagenyi",
+    tabPulse: "Okulondoola n'Obw'ekyama",
+    tabAudience: "Abagenyi ne SMS",
+    tabPhotos: "Ebifaananyi by'Omukolo",
+    tabQr: "Kaadi ya QR",
+    langLabel: "Olulimi lw'Akaboozi:",
+  },
+  sw: {
+    eyebrow: "KITUO CHA UONGOZI WA MATUKIO CHA BAGGA",
+    title: "Dashibodi ya Waandaaji na MC ya Bagga",
+    subtitle:
+      "Idhinisha jumbe za moja kwa moja, fuatilia Afya ya Ukumbi, dhibiti jumbe za siri na USSD, tuma SMS, shiriki picha, au pakua Ripoti ya PDF.",
+    lockBtn: "Funga Dashibodi",
+    pdfBtn: "Ripoti ya Baada ya Tukio (PDF)",
+    pendingMetric: "Jumbe Zinazosubiri",
+    liveMetric: "Ziko Moja kwa Moja",
+    healthMetric: "Kielezo cha Afya ya Ukumbi",
+    audienceMetric: "Walionaswa Kwenye Orodha",
+    tabWishes: "Jumbe za Wageni",
+    tabPulse: "Uchambuzi na Jumbe za Siri",
+    tabAudience: "Waliohudhuria na SMS",
+    tabPhotos: "Picha za Tukio",
+    tabQr: "Msimbo wa QR",
+    langLabel: "Lugha ya Dashibodi:",
+  },
 };
 
 function extractStoragePath(audioUrl) {
@@ -54,6 +114,12 @@ function normalizeHttpUrl(rawUrl) {
   return `https://${trimmed}`;
 }
 
+function isHighUrgency(item) {
+  if (!item) return false;
+  if (item.is_urgent === true) return true;
+  return String(item.urgency || "").toUpperCase() === "HIGH";
+}
+
 function App() {
   const path = window.location.pathname;
   const isMC = path === "/mc";
@@ -76,6 +142,11 @@ function App() {
   );
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState("");
+
+  const [managerLang, setManagerLang] = useState(() => {
+    const saved = localStorage.getItem("bagga_manager_lang");
+    return saved && MANAGER_UI_TEXT[saved] ? saved : "en";
+  });
 
   const [guestLanguage, setGuestLanguage] = useState(validInitialLang);
   const [submissionMode, setSubmissionMode] = useState("wish");
@@ -106,6 +177,18 @@ function App() {
 
   const [wishes, setWishes] = useState([]);
   const [feedbackList, setFeedbackList] = useState([]);
+  const [audienceList, setAudienceList] = useState([]);
+  const [showAllAudience, setShowAllAudience] = useState(false);
+  const [showAllFeedback, setShowAllFeedback] = useState(true);
+
+  // SMS Reply & Broadcast state (connected to Flask backend)
+  const [broadcastMessage, setBroadcastMessage] = useState(
+    "Thank you for joining us today! Enjoy the celebration."
+  );
+  const [isSendingBroadcast, setIsSendingBroadcast] = useState(false);
+  const [smsStatusMessage, setSmsStatusMessage] = useState("");
+  const [replyDrafts, setReplyDrafts] = useState({});
+  const [sendingReplyPhone, setSendingReplyPhone] = useState("");
 
   // Photographer & Event Gallery state
   const [galleryUrl, setGalleryUrl] = useState("");
@@ -123,22 +206,40 @@ function App() {
   const [isPaused, setIsPaused] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [selectedTheme, setSelectedTheme] = useState("classic");
-  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "photos" | "qr"
+  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "audience" | "photos" | "qr"
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const slideshowAudioRef = useRef(null);
   const audioEndTimeoutRef = useRef(null);
 
   // QR Code Generator state
-  const [qrEventTitle, setQrEventTitle] = useState("Our Wedding Celebration");
+  const [qrEventTitle, setQrEventTitle] = useState("Bagga Celebration");
   const [qrTableLabel, setQrTableLabel] = useState("");
   const [qrDefaultLang, setQrDefaultLang] = useState("lg");
   const [qrCopied, setQrCopied] = useState(false);
 
+  const ui = MANAGER_UI_TEXT[managerLang] || MANAGER_UI_TEXT.en;
+
   const approvedWishes = wishes.filter((w) => w.approved === true);
   const pendingWishes = wishes.filter((w) => w.approved !== true);
   const unresolvedFeedback = feedbackList.filter((f) => !f.resolved);
+  const highUrgencyUnresolved = unresolvedFeedback.filter(isHighUrgency);
   const activeGalleryUrl = normalizeHttpUrl(galleryUrl);
+
+  const venueHealthIndex = (() => {
+    if (feedbackList.length === 0) return 100;
+    const penalty =
+      unresolvedFeedback.length * 6 + highUrgencyUnresolved.length * 10;
+    return Math.max(20, Math.min(100, 100 - penalty));
+  })();
+
+  const displayedFeedback = showAllFeedback
+    ? feedbackList
+    : feedbackList.slice(0, 5);
+
+  const displayedAudience = showAllAudience
+    ? audienceList
+    : audienceList.slice(0, 6);
 
   const currentWish =
     approvedWishes.length > 0
@@ -157,6 +258,80 @@ function App() {
     const query = params.toString();
     return `${base}${query ? `?${query}` : ""}#send-wish`;
   })();
+
+  function handleManagerLanguageChange(nextLang) {
+    setManagerLang(nextLang);
+    localStorage.setItem("bagga_manager_lang", nextLang);
+  }
+
+  function handleOpenPdfReport() {
+    window.open(`${BAGGA_API_URL}/report/pdf`, "_blank", "noopener,noreferrer");
+  }
+
+  async function handleSendDirectReply(phoneNumber) {
+    const cleanPhone = (phoneNumber || "").trim();
+    const text = (replyDrafts[cleanPhone] || "").trim();
+    if (!cleanPhone || !text) {
+      window.alert("Type a reply message before sending SMS.");
+      return;
+    }
+
+    setSendingReplyPhone(cleanPhone);
+    setSmsStatusMessage("");
+    try {
+      const res = await fetch(`${BAGGA_API_URL}/api/organizer/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone_number: cleanPhone, message: text }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to send SMS reply");
+
+      setReplyDrafts((prev) => ({ ...prev, [cleanPhone]: "" }));
+      setSmsStatusMessage(
+        `Reply sent to ${cleanPhone} (${data.mode || "ok"}).`
+      );
+    } catch (err) {
+      window.alert(
+        err?.message ||
+          "Could not reach Flask backend on 127.0.0.1:5000. Ensure python app.py is running."
+      );
+    } finally {
+      setSendingReplyPhone("");
+    }
+  }
+
+  async function handleSendBroadcast(event) {
+    event.preventDefault();
+    const text = (broadcastMessage || "").trim();
+    if (!text) {
+      window.alert("Enter a broadcast message first.");
+      return;
+    }
+
+    setIsSendingBroadcast(true);
+    setSmsStatusMessage("");
+    try {
+      const res = await fetch(`${BAGGA_API_URL}/api/organizer/thankyou`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Broadcast failed");
+
+      setSmsStatusMessage(
+        `Broadcast dispatched (${data.mode || "ok"}) to ${data.count ?? audienceList.length} captured number(s).`
+      );
+    } catch (err) {
+      window.alert(
+        err?.message ||
+          "Could not reach Flask backend on 127.0.0.1:5000. Ensure python app.py is running."
+      );
+    } finally {
+      setIsSendingBroadcast(false);
+    }
+  }
 
   function handleCopyQrLink() {
     navigator.clipboard?.writeText(generatedQrUrl);
@@ -214,12 +389,21 @@ function App() {
       .order("created_at", { ascending: false });
     if (fbData) setFeedbackList(fbData);
 
+    const { data: audData } = await supabase
+      .from("audience_members")
+      .select("*")
+      .order("last_seen_at", { ascending: false });
+    if (audData) setAudienceList(audData);
+
     const { data: settingsData } = await supabase
       .from("event_settings")
-      .select("gallery_url")
+      .select("event_name, gallery_url")
       .eq("id", 1)
       .maybeSingle();
     if (settingsData) {
+      if (settingsData.event_name) {
+        setQrEventTitle(settingsData.event_name);
+      }
       const savedUrl = settingsData.gallery_url || "";
       setGalleryUrl(savedUrl);
       setGalleryInput((prev) => (prev ? prev : savedUrl));
@@ -259,7 +443,7 @@ function App() {
       if (!cleanedUrl) setShowPhotoQrOnScreen(false);
       setGalleryStatusMessage(
         cleanedUrl
-          ? "Photographer photo link is now live for guests and the couple!"
+          ? "Photographer photo link is now live for guests and hosts!"
           : "Photo gallery link cleared."
       );
       await fetchAll();
@@ -278,7 +462,7 @@ function App() {
     fetchAll();
 
     const channel = supabase
-      .channel("vowmemories-live")
+      .channel("bagga-live")
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "wishes" },
@@ -287,6 +471,11 @@ function App() {
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "event_feedback" },
+        () => fetchAll()
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "audience_members" },
         () => fetchAll()
       )
       .on(
@@ -462,7 +651,7 @@ function App() {
       clearAudio();
       setShowPreview(false);
       setSuccessMessage(
-        "Your wish has been sent to the event team for review. Thank you for celebrating with us!"
+        "Your wish has been sent to the Bagga event team for review. Thank you for celebrating with us!"
       );
       await fetchAll();
     } catch (error) {
@@ -525,11 +714,14 @@ function App() {
 
       const { error } = await supabase.from("event_feedback").insert([
         {
+          source: "web",
+          language_code: guestLanguage,
           category: feedbackCategory,
           table_zone: tableZone.trim() || "General",
           note: storedNote,
           audio_url: uploadedAudioUrl,
           is_urgent: isUrgent,
+          urgency: isUrgent ? "HIGH" : "NORMAL",
           resolved: false,
         },
       ]);
@@ -600,7 +792,7 @@ function App() {
   }
 
   async function handleDeleteFeedback(item) {
-    const confirmed = window.confirm("Delete this private organizer note?");
+    const confirmed = window.confirm("Delete this organizer note?");
     if (!confirmed) return;
 
     const storagePath = extractStoragePath(item.audio_url);
@@ -691,7 +883,7 @@ function App() {
     <div className="app">
       <header className="navbar">
         <a href="/" className="logo">
-          VowMemories<span>.</span>
+          Bagga<span>.</span>
         </a>
 
         <nav aria-label="Main navigation">
@@ -711,22 +903,22 @@ function App() {
               )}
             </>
           )}
-          <a href="/keepsake">Couple's Vault</a>
+          <a href="/keepsake">Keepsake Vault</a>
           <a href="/mc">MC Console</a>
         </nav>
       </header>
 
-      {/* ==================== 1. MC & ORGANIZER CONSOLE (/mc) ==================== */}
+      {/* ==================== 1. BAGGA MC & ORGANIZER CONSOLE (/mc) ==================== */}
       {isMC && !mcUnlocked && (
         <main
           className="wish-section"
           style={{ minHeight: "75vh", paddingTop: "4rem" }}
         >
           <p className="eyebrow">RESTRICTED ACCESS</p>
-          <h2>MC & Organizer Console</h2>
+          <h2>Bagga MC & Organizer Console</h2>
           <p>
-            Enter the event staff PIN to manage live wishes and private guest
-            alerts.
+            Enter the event staff PIN to manage live wishes, Venue Health, and
+            private organizer alerts.
           </p>
 
           <form
@@ -773,7 +965,7 @@ function App() {
                     textShadow: "0 2px 10px rgba(0, 0, 0, 0.55)",
                   }}
                 >
-                  VowMemories
+                  Bagga
                 </h1>
               </div>
               <h2
@@ -984,42 +1176,84 @@ function App() {
             </div>
 
             <div className="slideshow-footer">
-              <p>VOWMEMORIES . CELEBRATING MOMENTS</p>
+              <p>BAGGA . CELEBRATING MOMENTS</p>
             </div>
           </section>
 
           <section className="saved-wishes">
             <div className="dashboard-heading">
-              <p className="eyebrow">EVENT COMMAND CENTER</p>
-              <h2>MC & Organizer Dashboard</h2>
-              <p>
-                Approve public wishes for the screen, handle private guest
-                comfort notes, share photographer photos, or print table QR
-                cards.
-              </p>
-              <button
-                type="button"
-                onClick={() => handleLock("mc")}
-                style={{ marginTop: "0.75rem" }}
+              <p className="eyebrow">{ui.eyebrow}</p>
+              <h2>{ui.title}</h2>
+              <p>{ui.subtitle}</p>
+
+              <div
+                style={{
+                  display: "flex",
+                  gap: "0.75rem",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  marginTop: "0.9rem",
+                }}
               >
-                Lock MC Console
-              </button>
+                <label htmlFor="manager-lang-select">{ui.langLabel}</label>
+                <select
+                  id="manager-lang-select"
+                  value={managerLang}
+                  onChange={(e) => handleManagerLanguageChange(e.target.value)}
+                  style={{ padding: "0.45rem 0.75rem", borderRadius: "8px" }}
+                >
+                  <option value="en">English</option>
+                  <option value="lg">Luganda</option>
+                  <option value="sw">Kiswahili</option>
+                </select>
+
+                <button
+                  type="button"
+                  className="submit-button"
+                  onClick={handleOpenPdfReport}
+                >
+                  {ui.pdfBtn}
+                </button>
+                <button type="button" onClick={() => fetchAll()}>
+                  Refresh Live Data
+                </button>
+                <button type="button" onClick={() => handleLock("mc")}>
+                  {ui.lockBtn}
+                </button>
+              </div>
             </div>
 
             <div className="wish-summary">
               <div className="summary-card">
                 <h3>{pendingWishes.length}</h3>
-                <p>Wishes Awaiting Approval</p>
+                <p>{ui.pendingMetric}</p>
               </div>
               <div className="summary-card">
                 <h3>{approvedWishes.length}</h3>
-                <p>Live on Screen</p>
+                <p>{ui.liveMetric}</p>
               </div>
               <div className="summary-card">
-                <h3>{unresolvedFeedback.length}</h3>
-                <p>Private Organizer Alerts</p>
+                <h3>{venueHealthIndex}%</h3>
+                <p>
+                  {ui.healthMetric} ({highUrgencyUnresolved.length} High Urgency)
+                </p>
+              </div>
+              <div className="summary-card">
+                <h3>{audienceList.length}</h3>
+                <p>{ui.audienceMetric}</p>
               </div>
             </div>
+
+            {smsStatusMessage && (
+              <div
+                className="success-message"
+                role="status"
+                style={{ marginBottom: "1.25rem" }}
+              >
+                <p>{smsStatusMessage}</p>
+              </div>
+            )}
 
             <div
               className="preview-actions"
@@ -1034,28 +1268,35 @@ function App() {
                 className={mcTab === "wishes" ? "submit-button" : ""}
                 onClick={() => setMcTab("wishes")}
               >
-                Guest Wishes ({pendingWishes.length} Pending)
+                {ui.tabWishes} ({pendingWishes.length} Pending)
               </button>
               <button
                 type="button"
                 className={mcTab === "pulse" ? "submit-button" : ""}
                 onClick={() => setMcTab("pulse")}
               >
-                Whisper-to-MC Pulse ({unresolvedFeedback.length})
+                {ui.tabPulse} ({unresolvedFeedback.length} Open)
+              </button>
+              <button
+                type="button"
+                className={mcTab === "audience" ? "submit-button" : ""}
+                onClick={() => setMcTab("audience")}
+              >
+                {ui.tabAudience} ({audienceList.length})
               </button>
               <button
                 type="button"
                 className={mcTab === "photos" ? "submit-button" : ""}
                 onClick={() => setMcTab("photos")}
               >
-                Event Photos {activeGalleryUrl ? "(Live)" : ""}
+                {ui.tabPhotos} {activeGalleryUrl ? "(Live)" : ""}
               </button>
               <button
                 type="button"
                 className={mcTab === "qr" ? "submit-button" : ""}
                 onClick={() => setMcTab("qr")}
               >
-                Guest QR Code
+                {ui.tabQr}
               </button>
             </div>
 
@@ -1146,27 +1387,64 @@ function App() {
 
             {mcTab === "pulse" && (
               <div className="pending-section">
-                <h3>Private Event Feedback & Praise (Never Public)</h3>
-                {feedbackList.length === 0 ? (
-                  <p>No private organizer notes yet.</p>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "0.75rem",
+                    marginBottom: "1rem",
+                  }}
+                >
+                  <h3 style={{ margin: 0 }}>
+                    Private Event Feedback & USSD Triage ({feedbackList.length})
+                  </h3>
+                  {feedbackList.length > 5 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllFeedback((prev) => !prev)}
+                    >
+                      {showAllFeedback ? "Show Less" : "Show All"}
+                    </button>
+                  )}
+                </div>
+
+                {displayedFeedback.length === 0 ? (
+                  <p>No organizer or USSD notes yet.</p>
                 ) : (
-                  feedbackList.map((item) => {
+                  displayedFeedback.map((item) => {
                     const parsed = parseLanguagePrefix(item.note);
+                    const high = isHighUrgency(item);
+                    const langCode = (
+                      item.language_code ||
+                      parsed.lang ||
+                      "en"
+                    ).toLowerCase();
+                    const sourceTag = String(
+                      item.source || "web"
+                    ).toUpperCase();
+
                     return (
                       <div
                         className="wish-card"
                         key={item.id}
                         style={{
-                          borderLeft: item.is_urgent
+                          borderLeft: high
                             ? "5px solid #b91c1c"
                             : "5px solid #6b2135",
-                          opacity: item.resolved ? 0.7 : 1,
+                          opacity: item.resolved ? 0.72 : 1,
                         }}
                       >
                         <h4>
-                          {item.is_urgent ? "URGENT • " : ""}
-                          {item.category} — Table/Zone: {item.table_zone}{" "}
-                          <small>({LANG_BADGE[parsed.lang] || "English"})</small>
+                          {high ? "HIGH URGENCY • " : "NORMAL • "}
+                          {item.category} — Table/Zone:{" "}
+                          {item.table_zone || "General"}{" "}
+                          <small>
+                            ([{sourceTag}] • {langCode.toUpperCase()}
+                            {item.phone_number ? ` • ${item.phone_number}` : ""}
+                            )
+                          </small>
                         </h4>
                         {item.audio_url && (
                           <audio
@@ -1192,6 +1470,121 @@ function App() {
                             onClick={() => handleDeleteFeedback(item)}
                           >
                             Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {mcTab === "audience" && (
+              <div className="pending-section">
+                <h3>Broadcast SMS to Captured Audience ({audienceList.length})</h3>
+                <form
+                  className="wish-form"
+                  style={{ maxWidth: "560px", margin: "0 auto 1.75rem" }}
+                  onSubmit={handleSendBroadcast}
+                >
+                  <label htmlFor="broadcast-sms-input">
+                    Announcement or Thank-You SMS Message
+                  </label>
+                  <input
+                    id="broadcast-sms-input"
+                    type="text"
+                    placeholder="e.g., Thank you for celebrating with us on Bagga!"
+                    value={broadcastMessage}
+                    onChange={(e) => setBroadcastMessage(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="submit-button"
+                    disabled={isSendingBroadcast}
+                  >
+                    {isSendingBroadcast
+                      ? "Sending Broadcast..."
+                      : "Send Broadcast SMS"}
+                  </button>
+                </form>
+
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "0.75rem",
+                    marginBottom: "1rem",
+                  }}
+                >
+                  <h3 style={{ margin: 0 }}>
+                    Captured Audience Directory ({audienceList.length})
+                  </h3>
+                  {audienceList.length > 6 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllAudience((prev) => !prev)}
+                    >
+                      {showAllAudience ? "Show Less" : "Show All"}
+                    </button>
+                  )}
+                </div>
+
+                {displayedAudience.length === 0 ? (
+                  <p>
+                    Captured USSD and SMS attendee phone numbers will appear here
+                    automatically once USSD sessions run.
+                  </p>
+                ) : (
+                  displayedAudience.map((member) => {
+                    const phone = member.phone_number;
+                    return (
+                      <div className="wish-card" key={member.id || phone}>
+                        <h4>
+                          {phone}{" "}
+                          <small>
+                            (Lang:{" "}
+                            {String(member.preferred_lang || "en").toUpperCase()}{" "}
+                            • Notes: {member.notes_count ?? 0})
+                          </small>
+                        </h4>
+                        {member.last_seen_at && (
+                          <small>
+                            Last active:{" "}
+                            {new Date(member.last_seen_at).toLocaleString()}
+                          </small>
+                        )}
+                        <div
+                          className="moderation-buttons"
+                          style={{ marginTop: "0.75rem" }}
+                        >
+                          <input
+                            type="text"
+                            placeholder={`Reply SMS to ${phone}...`}
+                            value={replyDrafts[phone] || ""}
+                            onChange={(e) =>
+                              setReplyDrafts((prev) => ({
+                                ...prev,
+                                [phone]: e.target.value,
+                              }))
+                            }
+                            style={{
+                              flex: 1,
+                              minWidth: "200px",
+                              padding: "0.55rem 0.75rem",
+                              borderRadius: "8px",
+                              border: "1px solid #d6c7b8",
+                            }}
+                          />
+                          <button
+                            type="button"
+                            disabled={sendingReplyPhone === phone}
+                            onClick={() => handleSendDirectReply(phone)}
+                          >
+                            {sendingReplyPhone === phone
+                              ? "Sending..."
+                              : "Send Reply"}
                           </button>
                         </div>
                       </div>
@@ -1351,7 +1744,7 @@ function App() {
                 <h3>Printable Event & Table QR Generator</h3>
                 <p>
                   Print or display this QR code on reception tables so guests
-                  scan straight into VowMemories on their phones.
+                  scan straight into Bagga on their phones.
                 </p>
 
                 <div
@@ -1362,7 +1755,7 @@ function App() {
                   <input
                     id="qr-event-title"
                     type="text"
-                    placeholder="e.g., Sarah & David's Wedding"
+                    placeholder="e.g., Sarah & David's Celebration"
                     value={qrEventTitle}
                     onChange={(e) => setQrEventTitle(e.target.value)}
                   />
@@ -1410,7 +1803,7 @@ function App() {
                     }}
                   >
                     <p className="eyebrow" style={{ marginBottom: "0.35rem" }}>
-                      VOWMEMORIES GUESTBOOK
+                      BAGGA GUESTBOOK
                     </p>
                     <h3 style={{ marginBottom: "0.25rem" }}>
                       {qrEventTitle || "Our Celebration"}
@@ -1482,16 +1875,16 @@ function App() {
         </main>
       )}
 
-      {/* ==================== 2. COUPLE'S KEEPSAKE VAULT (/keepsake) ==================== */}
+      {/* ==================== 2. KEEPSAKE VAULT (/keepsake) ==================== */}
       {isKeepsake && !coupleUnlocked && (
         <main
           className="wish-section"
           style={{ minHeight: "75vh", paddingTop: "4rem" }}
         >
           <p className="eyebrow">PRIVATE KEEPSAKE</p>
-          <h2>Bride & Groom Memory Vault</h2>
+          <h2>Host & Couple Memory Vault</h2>
           <p>
-            Enter the couple's PIN to read and listen to all saved wedding
+            Enter the vault PIN to read and listen to all saved celebration
             memories.
           </p>
 
@@ -1500,7 +1893,7 @@ function App() {
             style={{ maxWidth: "420px", margin: "1.5rem auto" }}
             onSubmit={(e) => handleUnlock(e, "couple")}
           >
-            <label htmlFor="couple-pin-input">Couple's Keepsake PIN</label>
+            <label htmlFor="couple-pin-input">Keepsake PIN</label>
             <input
               id="couple-pin-input"
               type="password"
@@ -1529,10 +1922,10 @@ function App() {
         <main className="saved-wishes" style={{ paddingTop: "3rem" }}>
           <div className="dashboard-heading">
             <p className="eyebrow">FOREVER ARCHIVE</p>
-            <h2>Bride & Groom Keepsake Book</h2>
+            <h2>Bagga Keepsake Book</h2>
             <p>
               Every approved written note, voice recording, and official
-              photographer album from your special day.
+              photographer album from your celebration.
             </p>
             <div
               className="preview-actions"
@@ -1590,7 +1983,7 @@ function App() {
 
           {approvedWishes.length === 0 ? (
             <p style={{ textAlign: "center" }}>
-              Approved wishes will be preserved here for the couple.
+              Approved wishes will be preserved here for the hosts and couple.
             </p>
           ) : (
             approvedWishes.map((wish) => {
@@ -1646,13 +2039,13 @@ function App() {
                 </a>
               ) : (
                 <a href="#how-it-works" className="secondary-button">
-                  Discover VowMemories
+                  Discover Bagga
                 </a>
               )}
             </div>
             <div className="hero-note">
-              <span></span>A guestbook for messages, voice memories, and
-              meaningful moments.
+              <span></span>Bagga — for celebration wishes, voice memories, live
+              venue care, and keepsakes.
             </div>
           </section>
 
@@ -1687,7 +2080,7 @@ function App() {
                 <h3>Make It Memorable</h3>
                 <p>
                   Approved wishes appear on the live screen and stay saved in
-                  the couple's keepsake book.
+                  the keepsake book.
                 </p>
               </div>
             </div>
@@ -2164,7 +2557,7 @@ function App() {
       )}
 
       <footer>
-        <p>VowMemories © 2026. Made for meaningful moments.</p>
+        <p>Bagga © 2026. Made for meaningful moments.</p>
       </footer>
     </div>
   );
