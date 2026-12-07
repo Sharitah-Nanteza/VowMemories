@@ -2,6 +2,7 @@ import datetime
 import html
 import json
 import os
+import re
 import sqlite3
 import urllib.parse
 import urllib.request
@@ -22,10 +23,16 @@ SUPABASE_KEY = (
     os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
     or os.getenv("SUPABASE_ANON_KEY", "").strip()
 )
+DEFAULT_EVENT_CODE = os.getenv("BAGGA_DEFAULT_EVENT", "bagga-default").strip()
 
 AT_USERNAME = os.getenv("AT_USERNAME", "sandbox").strip()
 AT_API_KEY = os.getenv("AT_API_KEY", "").strip()
 AT_SENDER_ID = os.getenv("AT_SENDER_ID", "").strip()
+
+
+def normalize_event_code(raw: str | None) -> str:
+    clean = re.sub(r"[^a-z0-9]+", "-", (raw or "").lower().strip()).strip("-")
+    return clean or DEFAULT_EVENT_CODE
 
 
 def get_db():
@@ -40,10 +47,12 @@ def init_db():
             """
             CREATE TABLE IF NOT EXISTS audience_members (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                phone_number TEXT UNIQUE NOT NULL,
+                event_code TEXT DEFAULT 'bagga-default',
+                phone_number TEXT NOT NULL,
                 preferred_lang TEXT DEFAULT 'en',
                 notes_count INTEGER DEFAULT 0,
-                last_seen_at TEXT NOT NULL
+                last_seen_at TEXT NOT NULL,
+                UNIQUE(event_code, phone_number)
             )
             """
         )
@@ -51,6 +60,7 @@ def init_db():
             """
             CREATE TABLE IF NOT EXISTS event_feedback (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_code TEXT DEFAULT 'bagga-default',
                 source TEXT DEFAULT 'ussd',
                 phone_number TEXT,
                 language_code TEXT DEFAULT 'en',
@@ -65,6 +75,15 @@ def init_db():
             )
             """
         )
+        for table in ("audience_members", "event_feedback"):
+            cols = [
+                r["name"]
+                for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            ]
+            if "event_code" not in cols:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN event_code TEXT DEFAULT 'bagga-default'"
+                )
         conn.commit()
 
 
@@ -96,37 +115,46 @@ def sync_to_supabase(table: str, payload: dict, on_conflict: str | None = None):
         app.logger.warning("Supabase sync skipped (%s): %s", table, exc)
 
 
-def upsert_audience_and_save_note(phone: str, lang_code: str, raw_text: str):
+def upsert_audience_and_save_note(
+    phone: str, lang_code: str, raw_text: str, event_code: str
+):
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     triage = analyze_attendee_note(raw_text, lang_code)
 
     with get_db() as conn:
         existing = conn.execute(
-            "SELECT notes_count FROM audience_members WHERE phone_number = ?",
-            (phone,),
+            "SELECT id, notes_count FROM audience_members WHERE phone_number = ? AND event_code = ?",
+            (phone, event_code),
         ).fetchone()
         next_count = (existing["notes_count"] if existing else 0) + 1
 
-        conn.execute(
-            """
-            INSERT INTO audience_members (phone_number, preferred_lang, notes_count, last_seen_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(phone_number) DO UPDATE SET
-                preferred_lang = excluded.preferred_lang,
-                notes_count = excluded.notes_count,
-                last_seen_at = excluded.last_seen_at
-            """,
-            (phone, lang_code, next_count, now_iso),
-        )
+        if existing:
+            conn.execute(
+                """
+                UPDATE audience_members
+                SET preferred_lang = ?, notes_count = ?, last_seen_at = ?
+                WHERE id = ?
+                """,
+                (lang_code, next_count, now_iso, existing["id"]),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO audience_members (event_code, phone_number, preferred_lang, notes_count, last_seen_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (event_code, phone, lang_code, next_count, now_iso),
+            )
 
         cur = conn.execute(
             """
             INSERT INTO event_feedback (
-                source, phone_number, language_code, category, table_zone,
+                event_code, source, phone_number, language_code, category, table_zone,
                 note, translation, suggested_reply, urgency, resolved, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
+                event_code,
                 "ussd",
                 phone,
                 lang_code,
@@ -145,6 +173,7 @@ def upsert_audience_and_save_note(phone: str, lang_code: str, raw_text: str):
     sync_to_supabase(
         "audience_members",
         {
+            "event_code": event_code,
             "phone_number": phone,
             "preferred_lang": lang_code,
             "notes_count": next_count,
@@ -156,6 +185,7 @@ def upsert_audience_and_save_note(phone: str, lang_code: str, raw_text: str):
     sync_to_supabase(
         "event_feedback",
         {
+            "event_code": event_code,
             "source": "ussd",
             "phone_number": phone,
             "language_code": lang_code,
@@ -212,7 +242,7 @@ def send_sms(recipients: list[str], message: str) -> dict:
 def index():
     return jsonify(
         {
-            "service": "bagga-ussd-sms",
+            "service": "bagga-multi-event-backend",
             "status": "running",
             "endpoints": [
                 "/health",
@@ -227,13 +257,14 @@ def index():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "bagga-ussd-sms"})
+    return jsonify({"status": "ok", "service": "bagga-multi-event-backend"})
 
 
 @app.route("/ussd", methods=["POST", "GET"])
 def ussd_callback():
     phone = (request.values.get("phoneNumber") or "").strip()
     text = (request.values.get("text") or "").strip()
+    event_code = normalize_event_code(request.values.get("event_code"))
     parts = [p.strip() for p in text.split("*") if p.strip()] if text else []
 
     if len(parts) == 0:
@@ -254,7 +285,9 @@ def ussd_callback():
         return Response(prompts[lang_code], mimetype="text/plain")
 
     note_text = "*".join(parts[1:])
-    _, triage = upsert_audience_and_save_note(phone, lang_code, note_text)
+    _, triage = upsert_audience_and_save_note(
+        phone, lang_code, note_text, event_code
+    )
 
     end_msgs = {
         "en": f"END Received ({triage['category']}). Thank you for using Bagga.",
@@ -279,11 +312,15 @@ def organizer_reply():
 def organizer_broadcast():
     data = request.get_json(silent=True) or {}
     message = (data.get("message") or "").strip()
+    event_code = normalize_event_code(data.get("event_code"))
     if not message:
         return jsonify({"error": "message is required"}), 400
 
     with get_db() as conn:
-        rows = conn.execute("SELECT phone_number FROM audience_members").fetchall()
+        rows = conn.execute(
+            "SELECT phone_number FROM audience_members WHERE event_code = ?",
+            (event_code,),
+        ).fetchall()
     phones = [r["phone_number"] for r in rows]
     result = send_sms(phones, message)
     return jsonify(result)
@@ -291,12 +328,15 @@ def organizer_broadcast():
 
 @app.route("/report/pdf", methods=["GET"])
 def post_event_report():
+    event_code = normalize_event_code(request.args.get("event_code"))
     with get_db() as conn:
         notes = conn.execute(
-            "SELECT * FROM event_feedback ORDER BY created_at DESC"
+            "SELECT * FROM event_feedback WHERE event_code = ? ORDER BY created_at DESC",
+            (event_code,),
         ).fetchall()
         audience = conn.execute(
-            "SELECT * FROM audience_members ORDER BY notes_count DESC"
+            "SELECT * FROM audience_members WHERE event_code = ? ORDER BY notes_count DESC",
+            (event_code,),
         ).fetchall()
 
     total_notes = len(notes)
@@ -327,7 +367,7 @@ def post_event_report():
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>Bagga Post-Event Report</title>
+  <title>Bagga Post-Event Report — {html.escape(event_code)}</title>
   <style>
     body {{ font-family: Arial, sans-serif; margin: 2rem; color: #1f1f1f; }}
     h1 {{ margin-bottom: 0.25rem; }}
@@ -343,7 +383,7 @@ def post_event_report():
 <body>
   <button class="no-print" onclick="window.print()" style="float:right;padding:0.5rem 0.9rem;">Print / Save PDF</button>
   <h1>Bagga Post-Event Telemetry Report</h1>
-  <div class="meta">Generated: {html.escape(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))}</div>
+  <div class="meta">Event Code: <strong>{html.escape(event_code)}</strong> • Generated: {html.escape(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))}</div>
   <div class="kpis">
     <div class="kpi"><strong>Venue Health Index:</strong> {health_pct}%</div>
     <div class="kpi"><strong>Total Notes:</strong> {total_notes}</div>
@@ -354,7 +394,7 @@ def post_event_report():
     <thead>
       <tr><th>Time</th><th>Attendee</th><th>Lang</th><th>Category</th><th>Urgency</th><th>Note</th></tr>
     </thead>
-    <tbody>{rows_html or '<tr><td colspan="6">No notes recorded yet.</td></tr>'}</tbody>
+    <tbody>{rows_html or '<tr><td colspan="6">No notes recorded yet for this event.</td></tr>'}</tbody>
   </table>
 </body>
 </html>"""

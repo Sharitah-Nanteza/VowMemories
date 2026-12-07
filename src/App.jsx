@@ -7,11 +7,20 @@ import {
 } from "./geminiService";
 import "./App.css";
 
-const MC_PIN = import.meta.env.VITE_MC_PIN || "1234";
-const COUPLE_PIN = import.meta.env.VITE_COUPLE_PIN || "2026";
+const DEFAULT_MC_PIN = import.meta.env.VITE_MC_PIN || "1234";
+const DEFAULT_COUPLE_PIN = import.meta.env.VITE_COUPLE_PIN || "2026";
 const BAGGA_API_URL = (
   import.meta.env.VITE_BAGGA_API_URL || "http://127.0.0.1:5000"
 ).replace(/\/+$/, "");
+
+const EVENT_TYPES = [
+  "Wedding / Kwanjula",
+  "Birthday Celebration",
+  "Conference / Summit",
+  "Concert / Festival",
+  "Hackathon / Demo Day",
+  "Corporate / Community Event",
+];
 
 const GUEST_LANGUAGES = [
   { code: "lg", label: "Luganda" },
@@ -38,25 +47,26 @@ const MANAGER_UI_TEXT = {
     eyebrow: "BAGGA EVENT COMMAND CENTER",
     title: "Bagga Organizer & MC Console",
     subtitle:
-      "Moderate live wishes, monitor Venue Health, triage private & USSD notes, send SMS replies or broadcasts, share photos, or export the Post-Event PDF Report.",
+      "Manage events, moderate live messages, monitor Venue Health, triage private & USSD notes, send SMS replies, or export the Post-Event PDF Report.",
     lockBtn: "Lock Console",
     pdfBtn: "Export Post-Event Report (PDF)",
-    pendingMetric: "Wishes Awaiting Approval",
+    pendingMetric: "Messages Awaiting Approval",
     liveMetric: "Live on Screen",
     healthMetric: "Venue Health Index",
     audienceMetric: "Captured Audience",
-    tabWishes: "Guest Wishes",
+    tabWishes: "Guest Messages",
     tabPulse: "Triage & Whispers",
     tabAudience: "Audience & SMS",
-    tabPhotos: "Event Photos",
-    tabQr: "Guest QR Code",
+    tabPhotos: "Event Media & Photos",
+    tabQr: "Event QR & Access",
+    tabEvents: "Events & Security",
     langLabel: "Dashboard Language:",
   },
   lg: {
     eyebrow: "EKITONGOLE KY'EMIKOLO KYA BAGGA",
     title: "Akaboozi k'Abateesiteesi n'aba MC aba Bagga",
     subtitle:
-      "Kkiriza obubaka obulabika ku lutimbe, genda mu maaso n'obulamu bw'ekifo, tunula mu bubaka obw'ekyama, sindika SMS, era fulumya alipoota ya PDF.",
+      "Ddukanya emikolo, kkiriza obubaka obulabika ku lutimbe, genda mu maaso n'obulamu bw'ekifo, sindika SMS, era fulumya alipoota ya PDF.",
     lockBtn: "Siba Akaboozi",
     pdfBtn: "Fulumya Alipoota (PDF)",
     pendingMetric: "Obubaka obulinda okukkirizibwa",
@@ -68,13 +78,14 @@ const MANAGER_UI_TEXT = {
     tabAudience: "Abagenyi ne SMS",
     tabPhotos: "Ebifaananyi by'Omukolo",
     tabQr: "Kaadi ya QR",
+    tabEvents: "Emikolo n'Obukuumi",
     langLabel: "Olulimi lw'Akaboozi:",
   },
   sw: {
     eyebrow: "KITUO CHA UONGOZI WA MATUKIO CHA BAGGA",
     title: "Dashibodi ya Waandaaji na MC ya Bagga",
     subtitle:
-      "Idhinisha jumbe za moja kwa moja, fuatilia Afya ya Ukumbi, dhibiti jumbe za siri na USSD, tuma SMS, shiriki picha, au pakua Ripoti ya PDF.",
+      "Simamia matukio, idhinisha jumbe za moja kwa moja, fuatilia Afya ya Ukumbi, tuma SMS, shiriki picha, au pakua Ripoti ya PDF.",
     lockBtn: "Funga Dashibodi",
     pdfBtn: "Ripoti ya Baada ya Tukio (PDF)",
     pendingMetric: "Jumbe Zinazosubiri",
@@ -86,9 +97,25 @@ const MANAGER_UI_TEXT = {
     tabAudience: "Waliohudhuria na SMS",
     tabPhotos: "Picha za Tukio",
     tabQr: "Msimbo wa QR",
+    tabEvents: "Matukio na Usalama",
     langLabel: "Lugha ya Dashibodi:",
   },
 };
+
+function slugifyEventCode(raw) {
+  const clean = (raw || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return clean || "bagga-default";
+}
+
+function maskPhone(phone) {
+  const clean = (phone || "").trim();
+  if (clean.length <= 6) return clean;
+  return `${clean.slice(0, 6)} *** ${clean.slice(-3)}`;
+}
 
 function extractStoragePath(audioUrl) {
   if (!audioUrl) return null;
@@ -128,20 +155,47 @@ function App() {
   const urlParams = new URLSearchParams(window.location.search);
   const initialLangParam = urlParams.get("lang");
   const initialTableParam = urlParams.get("table") || "";
+  const initialPassParam = (urlParams.get("pass") || "").trim();
+  const initialEventCode = slugifyEventCode(
+    urlParams.get("event") ||
+      localStorage.getItem("bagga_active_event") ||
+      "bagga-default"
+  );
+
   const validInitialLang = GUEST_LANGUAGES.some(
     (l) => l.code === initialLangParam
   )
     ? initialLangParam
     : "lg";
 
+  const [activeEventCode, setActiveEventCode] = useState(initialEventCode);
+  const [eventsList, setEventsList] = useState([]);
+  const [activeEventConfig, setActiveEventConfig] = useState({
+    id: 1,
+    event_code: initialEventCode,
+    event_name: "Bagga Event",
+    event_type: "Celebration",
+    gallery_url: "",
+    guest_passcode: "2026",
+    mc_pin: DEFAULT_MC_PIN,
+    host_pin: DEFAULT_COUPLE_PIN,
+  });
+
+  // Security & Role Unlock State
   const [mcUnlocked, setMcUnlocked] = useState(
-    () => sessionStorage.getItem("vm_mc_unlocked") === "true"
+    () => sessionStorage.getItem(`bagga_mc_${initialEventCode}`) === "true"
   );
   const [coupleUnlocked, setCoupleUnlocked] = useState(
-    () => sessionStorage.getItem("vm_couple_unlocked") === "true"
+    () => sessionStorage.getItem(`bagga_host_${initialEventCode}`) === "true"
   );
+  const [guestVerified, setGuestVerified] = useState(
+    () => sessionStorage.getItem(`bagga_guest_${initialEventCode}`) === "true"
+  );
+  const [guestPassInput, setGuestPassInput] = useState(initialPassParam);
+  const [guestPassError, setGuestPassError] = useState("");
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState("");
+  const [revealPhones, setRevealPhones] = useState(false);
 
   const [managerLang, setManagerLang] = useState(() => {
     const saved = localStorage.getItem("bagga_manager_lang");
@@ -181,9 +235,18 @@ function App() {
   const [showAllAudience, setShowAllAudience] = useState(false);
   const [showAllFeedback, setShowAllFeedback] = useState(true);
 
+  // New Event & Security Settings Form State (/mc)
+  const [newEventName, setNewEventName] = useState("");
+  const [newEventType, setNewEventType] = useState(EVENT_TYPES[0]);
+  const [newEventCodeInput, setNewEventCodeInput] = useState("");
+  const [newGuestPasscode, setNewGuestPasscode] = useState("2026");
+  const [newMcPin, setNewMcPin] = useState("1234");
+  const [newHostPin, setNewHostPin] = useState("2026");
+  const [eventSetupStatus, setEventSetupStatus] = useState("");
+
   // SMS Reply & Broadcast state (connected to Flask backend)
   const [broadcastMessage, setBroadcastMessage] = useState(
-    "Thank you for joining us today! Enjoy the celebration."
+    "Thank you for joining us today! Powered by Bagga."
   );
   const [isSendingBroadcast, setIsSendingBroadcast] = useState(false);
   const [smsStatusMessage, setSmsStatusMessage] = useState("");
@@ -206,16 +269,16 @@ function App() {
   const [isPaused, setIsPaused] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [selectedTheme, setSelectedTheme] = useState("classic");
-  const [mcTab, setMcTab] = useState("wishes"); // "wishes" | "pulse" | "audience" | "photos" | "qr"
+  const [mcTab, setMcTab] = useState("wishes");
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const slideshowAudioRef = useRef(null);
   const audioEndTimeoutRef = useRef(null);
 
   // QR Code Generator state
-  const [qrEventTitle, setQrEventTitle] = useState("Bagga Celebration");
   const [qrTableLabel, setQrTableLabel] = useState("");
   const [qrDefaultLang, setQrDefaultLang] = useState("lg");
+  const [qrIncludePassInQr, setQrIncludePassInQr] = useState(true);
   const [qrCopied, setQrCopied] = useState(false);
 
   const ui = MANAGER_UI_TEXT[managerLang] || MANAGER_UI_TEXT.en;
@@ -253,11 +316,32 @@ function App() {
   const generatedQrUrl = (() => {
     const base = `${window.location.origin}/`;
     const params = new URLSearchParams();
+    params.set("event", activeEventCode);
     if (qrDefaultLang) params.set("lang", qrDefaultLang);
     if (qrTableLabel.trim()) params.set("table", qrTableLabel.trim());
-    const query = params.toString();
-    return `${base}${query ? `?${query}` : ""}#send-wish`;
+    if (qrIncludePassInQr && activeEventConfig.guest_passcode) {
+      params.set("pass", activeEventConfig.guest_passcode);
+    }
+    return `${base}?${params.toString()}#send-wish`;
   })();
+
+  function switchActiveEvent(nextCode) {
+    const normalized = slugifyEventCode(nextCode);
+    localStorage.setItem("bagga_active_event", normalized);
+    setActiveEventCode(normalized);
+    setGalleryInput("");
+    setGalleryStatusMessage("");
+    setMcUnlocked(sessionStorage.getItem(`bagga_mc_${normalized}`) === "true");
+    setCoupleUnlocked(
+      sessionStorage.getItem(`bagga_host_${normalized}`) === "true"
+    );
+    setGuestVerified(
+      sessionStorage.getItem(`bagga_guest_${normalized}`) === "true"
+    );
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.set("event", normalized);
+    window.history.replaceState({}, "", nextUrl.toString());
+  }
 
   function handleManagerLanguageChange(nextLang) {
     setManagerLang(nextLang);
@@ -265,7 +349,71 @@ function App() {
   }
 
   function handleOpenPdfReport() {
-    window.open(`${BAGGA_API_URL}/report/pdf`, "_blank", "noopener,noreferrer");
+    window.open(
+      `${BAGGA_API_URL}/report/pdf?event_code=${encodeURIComponent(activeEventCode)}`,
+      "_blank",
+      "noopener,noreferrer"
+    );
+  }
+
+  function handleVerifyGuestPass(event) {
+    event.preventDefault();
+    const expected = (activeEventConfig.guest_passcode || "").trim();
+    if (!expected || guestPassInput.trim() === expected) {
+      setGuestVerified(true);
+      setGuestPassError("");
+      sessionStorage.setItem(`bagga_guest_${activeEventCode}`, "true");
+    } else {
+      setGuestPassError(
+        "Invalid Event Passcode. Please check your table card or ask an usher."
+      );
+    }
+  }
+
+  async function handleCreateOrUpdateEvent(event) {
+    event.preventDefault();
+    const code = slugifyEventCode(newEventCodeInput || newEventName);
+    const title = newEventName.trim() || "Bagga Event";
+
+    setEventSetupStatus("Saving event...");
+    try {
+      const nextId =
+        eventsList.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) +
+        1;
+      const existing = eventsList.find((e) => e.event_code === code);
+
+      const payload = {
+        id: existing ? existing.id : nextId,
+        event_code: code,
+        event_name: title,
+        event_type: newEventType,
+        guest_passcode: newGuestPasscode.trim() || "2026",
+        mc_pin: newMcPin.trim() || DEFAULT_MC_PIN,
+        host_pin: newHostPin.trim() || DEFAULT_COUPLE_PIN,
+        updated_at: new Date().toISOString(),
+      };
+
+      const { error } = await supabase
+        .from("event_settings")
+        .upsert(payload, { onConflict: "id" });
+      if (error) throw error;
+
+      sessionStorage.setItem(`bagga_mc_${code}`, "true");
+      switchActiveEvent(code);
+      setNewEventName("");
+      setNewEventCodeInput("");
+      setEventSetupStatus(
+        `Event "${title}" (${code}) is now active! Share its QR card from Event QR & Access.`
+      );
+      await fetchAll(code);
+    } catch (err) {
+      console.error("Create event failed:", err);
+      setEventSetupStatus("");
+      window.alert(
+        err?.message ||
+          "Could not save event. Make sure you ran the Step 1 Supabase SQL migration."
+      );
+    }
   }
 
   async function handleSendDirectReply(phoneNumber) {
@@ -282,14 +430,18 @@ function App() {
       const res = await fetch(`${BAGGA_API_URL}/api/organizer/reply`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone_number: cleanPhone, message: text }),
+        body: JSON.stringify({
+          phone_number: cleanPhone,
+          message: text,
+          event_code: activeEventCode,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to send SMS reply");
 
       setReplyDrafts((prev) => ({ ...prev, [cleanPhone]: "" }));
       setSmsStatusMessage(
-        `Reply sent to ${cleanPhone} (${data.mode || "ok"}).`
+        `Reply sent to ${maskPhone(cleanPhone)} (${data.mode || "ok"}).`
       );
     } catch (err) {
       window.alert(
@@ -315,13 +467,16 @@ function App() {
       const res = await fetch(`${BAGGA_API_URL}/api/organizer/thankyou`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text }),
+        body: JSON.stringify({
+          message: text,
+          event_code: activeEventCode,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Broadcast failed");
 
       setSmsStatusMessage(
-        `Broadcast dispatched (${data.mode || "ok"}) to ${data.count ?? audienceList.length} captured number(s).`
+        `Broadcast dispatched (${data.mode || "ok"}) to ${data.count ?? audienceList.length} captured attendee(s) for ${activeEventConfig.event_name}.`
       );
     } catch (err) {
       window.alert(
@@ -348,66 +503,84 @@ function App() {
 
   function handleUnlock(event, role) {
     event.preventDefault();
-    const expected = role === "mc" ? MC_PIN : COUPLE_PIN;
+    const expected =
+      role === "mc"
+        ? activeEventConfig.mc_pin || DEFAULT_MC_PIN
+        : activeEventConfig.host_pin || DEFAULT_COUPLE_PIN;
+
     if (pinInput.trim() === expected) {
       if (role === "mc") {
         setMcUnlocked(true);
-        sessionStorage.setItem("vm_mc_unlocked", "true");
+        sessionStorage.setItem(`bagga_mc_${activeEventCode}`, "true");
       } else {
         setCoupleUnlocked(true);
-        sessionStorage.setItem("vm_couple_unlocked", "true");
+        sessionStorage.setItem(`bagga_host_${activeEventCode}`, "true");
       }
       setPinInput("");
       setPinError("");
     } else {
-      setPinError("Incorrect PIN. Please try again.");
+      setPinError("Incorrect PIN for this event. Please try again.");
     }
   }
 
   function handleLock(role) {
     if (role === "mc") {
       setMcUnlocked(false);
-      sessionStorage.removeItem("vm_mc_unlocked");
+      sessionStorage.removeItem(`bagga_mc_${activeEventCode}`);
     } else {
       setCoupleUnlocked(false);
-      sessionStorage.removeItem("vm_couple_unlocked");
+      sessionStorage.removeItem(`bagga_host_${activeEventCode}`);
     }
     setPinInput("");
     setPinError("");
   }
 
-  async function fetchAll() {
+  async function fetchAll(targetEventCode = activeEventCode) {
+    const { data: allEvents } = await supabase
+      .from("event_settings")
+      .select("*")
+      .order("id", { ascending: true });
+
+    if (allEvents && allEvents.length > 0) {
+      setEventsList(allEvents);
+      const matched =
+        allEvents.find((e) => e.event_code === targetEventCode) || allEvents[0];
+      setActiveEventConfig(matched);
+      const savedUrl = matched.gallery_url || "";
+      setGalleryUrl(savedUrl);
+      setGalleryInput((prev) => (prev ? prev : savedUrl));
+
+      if (!matched.guest_passcode) {
+        setGuestVerified(true);
+      } else if (
+        initialPassParam &&
+        initialPassParam === matched.guest_passcode.trim()
+      ) {
+        setGuestVerified(true);
+        sessionStorage.setItem(`bagga_guest_${targetEventCode}`, "true");
+      }
+    }
+
     const { data: wishData } = await supabase
       .from("wishes")
       .select("*")
+      .eq("event_code", targetEventCode)
       .order("created_at", { ascending: false });
     if (wishData) setWishes(wishData);
 
     const { data: fbData } = await supabase
       .from("event_feedback")
       .select("*")
+      .eq("event_code", targetEventCode)
       .order("created_at", { ascending: false });
     if (fbData) setFeedbackList(fbData);
 
     const { data: audData } = await supabase
       .from("audience_members")
       .select("*")
+      .eq("event_code", targetEventCode)
       .order("last_seen_at", { ascending: false });
     if (audData) setAudienceList(audData);
-
-    const { data: settingsData } = await supabase
-      .from("event_settings")
-      .select("event_name, gallery_url")
-      .eq("id", 1)
-      .maybeSingle();
-    if (settingsData) {
-      if (settingsData.event_name) {
-        setQrEventTitle(settingsData.event_name);
-      }
-      const savedUrl = settingsData.gallery_url || "";
-      setGalleryUrl(savedUrl);
-      setGalleryInput((prev) => (prev ? prev : savedUrl));
-    }
   }
 
   async function handleSaveGalleryLink(event) {
@@ -430,7 +603,8 @@ function App() {
     try {
       const { error } = await supabase.from("event_settings").upsert(
         {
-          id: 1,
+          id: activeEventConfig.id || 1,
+          event_code: activeEventCode,
           gallery_url: cleanedUrl,
           updated_at: new Date().toISOString(),
         },
@@ -443,7 +617,7 @@ function App() {
       if (!cleanedUrl) setShowPhotoQrOnScreen(false);
       setGalleryStatusMessage(
         cleanedUrl
-          ? "Photographer photo link is now live for guests and hosts!"
+          ? "Event media/photo link is now live (protected by Guest Passcode)!"
           : "Photo gallery link cleared."
       );
       await fetchAll();
@@ -451,7 +625,7 @@ function App() {
       console.error("Save gallery link failed:", err);
       window.alert(
         err?.message ||
-          "Could not save photo link. Make sure the event_settings table is created in Supabase."
+          "Could not save photo link. Make sure event_settings is updated in Supabase."
       );
     } finally {
       setIsSavingGallery(false);
@@ -459,36 +633,36 @@ function App() {
   }
 
   useEffect(() => {
-    fetchAll();
+    fetchAll(activeEventCode);
 
     const channel = supabase
-      .channel("bagga-live")
+      .channel(`bagga-live-${activeEventCode}`)
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "wishes" },
-        () => fetchAll()
+        () => fetchAll(activeEventCode)
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "event_feedback" },
-        () => fetchAll()
+        () => fetchAll(activeEventCode)
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "audience_members" },
-        () => fetchAll()
+        () => fetchAll(activeEventCode)
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "event_settings" },
-        () => fetchAll()
+        () => fetchAll(activeEventCode)
       )
       .subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, []);
+  }, [activeEventCode]);
 
   function clearAudio() {
     if (audioPreviewUrl) {
@@ -559,7 +733,7 @@ function App() {
 
   async function uploadVoiceBlob(blob) {
     const ext = blob.type.includes("mp4") ? "mp4" : "webm";
-    const fileName = `voice-${Date.now()}-${Math.random()
+    const fileName = `${activeEventCode}/voice-${Date.now()}-${Math.random()
       .toString(36)
       .slice(2, 7)}.${ext}`;
 
@@ -629,13 +803,14 @@ function App() {
           textContent = `Voice memory (${recordingSeconds}s)`;
         }
       } else {
-        setSubmitStatusText("Sending wish...");
+        setSubmitStatusText("Sending message...");
       }
 
       const storedMessage = `[${guestLanguage}] ${textContent}`;
 
       const { error: insertError } = await supabase.from("wishes").insert([
         {
+          event_code: activeEventCode,
           guest_name: guestName.trim(),
           wish_type: wishType,
           message: storedMessage,
@@ -651,14 +826,14 @@ function App() {
       clearAudio();
       setShowPreview(false);
       setSuccessMessage(
-        "Your wish has been sent to the Bagga event team for review. Thank you for celebrating with us!"
+        "Your message has been sent to the Bagga event team for moderation. Thank you for participating!"
       );
       await fetchAll();
     } catch (error) {
       console.error("Submit wish failed:", error);
       window.alert(
         error?.message ||
-          "Could not send wish. Check your connection and try again."
+          "Could not send message. Check your connection and try again."
       );
     } finally {
       setIsSubmitting(false);
@@ -714,6 +889,7 @@ function App() {
 
       const { error } = await supabase.from("event_feedback").insert([
         {
+          event_code: activeEventCode,
           source: "web",
           language_code: guestLanguage,
           category: feedbackCategory,
@@ -757,7 +933,7 @@ function App() {
       const story = await generateCelebrationSummary(plainWishes);
       setAiStory(story);
     } catch (err) {
-      window.alert(err.message || "Could not generate celebration story.");
+      window.alert(err.message || "Could not generate event summary.");
     } finally {
       setIsGeneratingStory(false);
     }
@@ -770,7 +946,7 @@ function App() {
 
   async function handleDeleteWish(wish) {
     const confirmed = window.confirm(
-      `Delete the wish from "${wish.guest_name}"?`
+      `Delete the message from "${wish.guest_name}"?`
     );
     if (!confirmed) return;
 
@@ -882,7 +1058,7 @@ function App() {
   return (
     <div className="app">
       <header className="navbar">
-        <a href="/" className="logo">
+        <a href={`/?event=${encodeURIComponent(activeEventCode)}`} className="logo">
           Bagga<span>.</span>
         </a>
 
@@ -891,8 +1067,8 @@ function App() {
             <>
               <a href="#home">Home</a>
               <a href="#how-it-works">How it works</a>
-              <a href="#send-wish">Share a Wish</a>
-              {activeGalleryUrl && (
+              <a href="#send-wish">Participate</a>
+              {guestVerified && activeGalleryUrl && (
                 <a
                   href={activeGalleryUrl}
                   target="_blank"
@@ -903,8 +1079,12 @@ function App() {
               )}
             </>
           )}
-          <a href="/keepsake">Keepsake Vault</a>
-          <a href="/mc">MC Console</a>
+          <a href={`/keepsake?event=${encodeURIComponent(activeEventCode)}`}>
+            Event Archive
+          </a>
+          <a href={`/mc?event=${encodeURIComponent(activeEventCode)}`}>
+            MC Console
+          </a>
         </nav>
       </header>
 
@@ -914,11 +1094,13 @@ function App() {
           className="wish-section"
           style={{ minHeight: "75vh", paddingTop: "4rem" }}
         >
-          <p className="eyebrow">RESTRICTED ACCESS</p>
+          <p className="eyebrow">
+            RESTRICTED ACCESS • {activeEventConfig.event_name.toUpperCase()}
+          </p>
           <h2>Bagga MC & Organizer Console</h2>
           <p>
-            Enter the event staff PIN to manage live wishes, Venue Health, and
-            private organizer alerts.
+            Select your event and enter the staff PIN to manage live messages,
+            Venue Health, and private alerts.
           </p>
 
           <form
@@ -926,6 +1108,29 @@ function App() {
             style={{ maxWidth: "420px", margin: "1.5rem auto" }}
             onSubmit={(e) => handleUnlock(e, "mc")}
           >
+            {eventsList.length > 1 && (
+              <>
+                <label htmlFor="mc-login-event">Active Event</label>
+                <select
+                  id="mc-login-event"
+                  value={activeEventCode}
+                  onChange={(e) => switchActiveEvent(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "0.85rem",
+                    borderRadius: "8px",
+                    marginBottom: "1rem",
+                  }}
+                >
+                  {eventsList.map((ev) => (
+                    <option key={ev.event_code} value={ev.event_code}>
+                      {ev.event_name} ({ev.event_type || "Event"})
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+
             <label htmlFor="mc-pin-input">MC Security PIN</label>
             <input
               id="mc-pin-input"
@@ -965,7 +1170,7 @@ function App() {
                     textShadow: "0 2px 10px rgba(0, 0, 0, 0.55)",
                   }}
                 >
-                  Bagga
+                  {activeEventConfig.event_name || "Bagga"}
                 </h1>
               </div>
               <h2
@@ -974,7 +1179,7 @@ function App() {
                   textShadow: "0 2px 10px rgba(0, 0, 0, 0.55)",
                 }}
               >
-                Live Event Messages
+                {activeEventConfig.event_type || "Live Event"} • Live Messages
               </h2>
               <p className="live-indicator">
                 <span className="live-dot"></span>
@@ -1006,7 +1211,7 @@ function App() {
             <div className="slideshow-card">
               {showPhotoQrOnScreen && activeGalleryUrl ? (
                 <div style={{ textAlign: "center" }}>
-                  <p className="wish-label">OFFICIAL PHOTOGRAPHER ALBUM</p>
+                  <p className="wish-label">OFFICIAL EVENT MEDIA ALBUM</p>
                   <h3>Scan for Event Photos</h3>
                   <span className="wish-divider"></span>
                   <div
@@ -1027,15 +1232,15 @@ function App() {
                     />
                   </div>
                   <p className="slideshow-message">
-                    Open your camera to view and download your event photos.
+                    Open your camera to view and download event photos.
                   </p>
                 </div>
               ) : currentWish && parsedCurrentWish ? (
                 <>
                   <p className="wish-label">
                     {currentWish.wish_type === "audio"
-                      ? "A VOICE MEMORY OF LOVE"
-                      : "A MESSAGE OF LOVE"}
+                      ? "LIVE VOICE NOTE"
+                      : "LIVE AUDIENCE MESSAGE"}
                   </p>
 
                   <h3>{currentWish.guest_name}</h3>
@@ -1096,8 +1301,8 @@ function App() {
                 </>
               ) : (
                 <p>
-                  Approved messages will appear here once they are ready to be
-                  shared.
+                  Approved messages for {activeEventConfig.event_name} will
+                  appear here once cleared by the MC.
                 </p>
               )}
             </div>
@@ -1149,7 +1354,7 @@ function App() {
                       className="slide-control"
                       onClick={() => setShowPhotoQrOnScreen((prev) => !prev)}
                     >
-                      {showPhotoQrOnScreen ? "Back to Wishes" : "Show Photo QR"}
+                      {showPhotoQrOnScreen ? "Back to Messages" : "Show Photo QR"}
                     </button>
                   )}
 
@@ -1176,13 +1381,16 @@ function App() {
             </div>
 
             <div className="slideshow-footer">
-              <p>BAGGA . CELEBRATING MOMENTS</p>
+              <p>BAGGA . POWERING EVERY EVENT</p>
             </div>
           </section>
 
           <section className="saved-wishes">
             <div className="dashboard-heading">
-              <p className="eyebrow">{ui.eyebrow}</p>
+              <p className="eyebrow">
+                {ui.eyebrow} • {activeEventConfig.event_name.toUpperCase()} (
+                {activeEventConfig.event_type || "Event"})
+              </p>
               <h2>{ui.title}</h2>
               <p>{ui.subtitle}</p>
 
@@ -1196,6 +1404,24 @@ function App() {
                   marginTop: "0.9rem",
                 }}
               >
+                <label htmlFor="active-event-select">Event:</label>
+                <select
+                  id="active-event-select"
+                  value={activeEventCode}
+                  onChange={(e) => switchActiveEvent(e.target.value)}
+                  style={{ padding: "0.45rem 0.75rem", borderRadius: "8px" }}
+                >
+                  {eventsList.length > 0 ? (
+                    eventsList.map((ev) => (
+                      <option key={ev.event_code} value={ev.event_code}>
+                        {ev.event_name} ({ev.event_code})
+                      </option>
+                    ))
+                  ) : (
+                    <option value={activeEventCode}>{activeEventCode}</option>
+                  )}
+                </select>
+
                 <label htmlFor="manager-lang-select">{ui.langLabel}</label>
                 <select
                   id="manager-lang-select"
@@ -1297,6 +1523,13 @@ function App() {
                 onClick={() => setMcTab("qr")}
               >
                 {ui.tabQr}
+              </button>
+              <button
+                type="button"
+                className={mcTab === "events" ? "submit-button" : ""}
+                onClick={() => setMcTab("events")}
+              >
+                {ui.tabEvents}
               </button>
             </div>
 
@@ -1411,7 +1644,7 @@ function App() {
                 </div>
 
                 {displayedFeedback.length === 0 ? (
-                  <p>No organizer or USSD notes yet.</p>
+                  <p>No organizer or USSD notes yet for this event.</p>
                 ) : (
                   displayedFeedback.map((item) => {
                     const parsed = parseLanguagePrefix(item.note);
@@ -1438,11 +1671,17 @@ function App() {
                       >
                         <h4>
                           {high ? "HIGH URGENCY • " : "NORMAL • "}
-                          {item.category} — Table/Zone:{" "}
+                          {item.category} — Zone:{" "}
                           {item.table_zone || "General"}{" "}
                           <small>
                             ([{sourceTag}] • {langCode.toUpperCase()}
-                            {item.phone_number ? ` • ${item.phone_number}` : ""}
+                            {item.phone_number
+                              ? ` • ${
+                                  revealPhones
+                                    ? item.phone_number
+                                    : maskPhone(item.phone_number)
+                                }`
+                              : ""}
                             )
                           </small>
                         </h4>
@@ -1493,7 +1732,7 @@ function App() {
                   <input
                     id="broadcast-sms-input"
                     type="text"
-                    placeholder="e.g., Thank you for celebrating with us on Bagga!"
+                    placeholder="e.g., Thank you for joining us today!"
                     value={broadcastMessage}
                     onChange={(e) => setBroadcastMessage(e.target.value)}
                   />
@@ -1521,28 +1760,39 @@ function App() {
                   <h3 style={{ margin: 0 }}>
                     Captured Audience Directory ({audienceList.length})
                   </h3>
-                  {audienceList.length > 6 && (
+                  <div style={{ display: "flex", gap: "0.5rem" }}>
                     <button
                       type="button"
-                      onClick={() => setShowAllAudience((prev) => !prev)}
+                      onClick={() => setRevealPhones((prev) => !prev)}
                     >
-                      {showAllAudience ? "Show Less" : "Show All"}
+                      {revealPhones ? "Mask Phone Numbers" : "Reveal Full Numbers"}
                     </button>
-                  )}
+                    {audienceList.length > 6 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllAudience((prev) => !prev)}
+                      >
+                        {showAllAudience ? "Show Less" : "Show All"}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {displayedAudience.length === 0 ? (
                   <p>
                     Captured USSD and SMS attendee phone numbers will appear here
-                    automatically once USSD sessions run.
+                    automatically once USSD sessions run for this event.
                   </p>
                 ) : (
                   displayedAudience.map((member) => {
                     const phone = member.phone_number;
+                    const displayPhone = revealPhones
+                      ? phone
+                      : maskPhone(phone);
                     return (
                       <div className="wish-card" key={member.id || phone}>
                         <h4>
-                          {phone}{" "}
+                          {displayPhone}{" "}
                           <small>
                             (Lang:{" "}
                             {String(member.preferred_lang || "en").toUpperCase()}{" "}
@@ -1561,7 +1811,7 @@ function App() {
                         >
                           <input
                             type="text"
-                            placeholder={`Reply SMS to ${phone}...`}
+                            placeholder={`Reply SMS to ${displayPhone}...`}
                             value={replyDrafts[phone] || ""}
                             onChange={(e) =>
                               setReplyDrafts((prev) => ({
@@ -1596,11 +1846,12 @@ function App() {
 
             {mcTab === "photos" && (
               <div className="pending-section">
-                <h3>Photographer & Event Photo Link</h3>
+                <h3>Event Media & Photographer Link</h3>
                 <p>
-                  Paste the photographer's Google Drive, Google Photos, Pixieset,
-                  or Dropbox album link so every attendee and the couple can
-                  browse and download their photos.
+                  Paste the event photographer's Google Drive, Google Photos,
+                  Pixieset, or Dropbox album link. Guests must pass the{" "}
+                  <strong>Event Guest Passcode</strong> before seeing or
+                  opening this album.
                 </p>
 
                 <form
@@ -1609,7 +1860,7 @@ function App() {
                   onSubmit={handleSaveGalleryLink}
                 >
                   <label htmlFor="photographer-gallery-url">
-                    Photographer Photo Album URL
+                    Event Photo / Media Album URL
                   </label>
                   <input
                     id="photographer-gallery-url"
@@ -1659,7 +1910,8 @@ function App() {
                             setShowPhotoQrOnScreen(false);
                             await supabase.from("event_settings").upsert(
                               {
-                                id: 1,
+                                id: activeEventConfig.id || 1,
+                                event_code: activeEventCode,
                                 gallery_url: "",
                                 updated_at: new Date().toISOString(),
                               },
@@ -1701,7 +1953,7 @@ function App() {
                         className="eyebrow"
                         style={{ marginBottom: "0.35rem" }}
                       >
-                        GUEST PHOTO DOWNLOAD QR
+                        VERIFIED GUEST MEDIA QR
                       </p>
                       <div
                         style={{
@@ -1720,19 +1972,9 @@ function App() {
                         />
                       </div>
                       <p style={{ marginTop: "0.75rem", fontSize: "0.95rem" }}>
-                        Guests can tap <strong>Event Photos</strong> on the app
-                        or scan this QR code to open the album.
+                        Verified attendees can tap <strong>Event Photos</strong>{" "}
+                        or scan this QR code.
                       </p>
-                      <small
-                        style={{
-                          display: "block",
-                          marginTop: "0.35rem",
-                          wordBreak: "break-all",
-                          opacity: 0.75,
-                        }}
-                      >
-                        {activeGalleryUrl}
-                      </small>
                     </div>
                   )}
                 </form>
@@ -1743,30 +1985,22 @@ function App() {
               <div className="pending-section">
                 <h3>Printable Event & Table QR Generator</h3>
                 <p>
-                  Print or display this QR code on reception tables so guests
-                  scan straight into Bagga on their phones.
+                  Print or display this QR code on reception tables, badges, or
+                  stage screens so invited guests enter directly into{" "}
+                  <strong>{activeEventConfig.event_name}</strong>.
                 </p>
 
                 <div
                   className="wish-form"
                   style={{ maxWidth: "520px", margin: "1.25rem auto" }}
                 >
-                  <label htmlFor="qr-event-title">Celebration Title</label>
-                  <input
-                    id="qr-event-title"
-                    type="text"
-                    placeholder="e.g., Sarah & David's Celebration"
-                    value={qrEventTitle}
-                    onChange={(e) => setQrEventTitle(e.target.value)}
-                  />
-
                   <label htmlFor="qr-table-label">
-                    Table or Zone Label (optional — auto-fills for guests)
+                    Table, Gate, or Zone Label (optional)
                   </label>
                   <input
                     id="qr-table-label"
                     type="text"
-                    placeholder="e.g., Table 4, VIP Tent"
+                    placeholder="e.g., Table 4, VIP Tent, Main Hall"
                     value={qrTableLabel}
                     onChange={(e) => setQrTableLabel(e.target.value)}
                   />
@@ -1792,6 +2026,24 @@ function App() {
                     ))}
                   </select>
 
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                      margin: "0.5rem 0 1rem",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={qrIncludePassInQr}
+                      onChange={(e) => setQrIncludePassInQr(e.target.checked)}
+                      style={{ width: "auto" }}
+                    />
+                    Embed Guest Passcode in official table QR (uncheck to require
+                    manual entry at the door)
+                  </label>
+
                   <div
                     style={{
                       background: "#ffffff",
@@ -1803,11 +2055,18 @@ function App() {
                     }}
                   >
                     <p className="eyebrow" style={{ marginBottom: "0.35rem" }}>
-                      BAGGA GUESTBOOK
+                      BAGGA OFFICIAL EVENT PASS
                     </p>
                     <h3 style={{ marginBottom: "0.25rem" }}>
-                      {qrEventTitle || "Our Celebration"}
+                      {activeEventConfig.event_name}
                     </h3>
+                    <small style={{ display: "block", marginBottom: "0.5rem" }}>
+                      {activeEventConfig.event_type || "Event"} • Guest
+                      Passcode:{" "}
+                      <strong>
+                        {activeEventConfig.guest_passcode || "Open"}
+                      </strong>
+                    </small>
                     {qrTableLabel.trim() && (
                       <p
                         style={{
@@ -1838,19 +2097,9 @@ function App() {
                     </div>
 
                     <p style={{ marginTop: "0.85rem", fontSize: "0.95rem" }}>
-                      Scan to leave a written wish, record a voice blessing, or
-                      message the organizers.
+                      Scan to leave a message, record a voice note, or message
+                      the organizers.
                     </p>
-                    <small
-                      style={{
-                        display: "block",
-                        marginTop: "0.4rem",
-                        wordBreak: "break-all",
-                        opacity: 0.7,
-                      }}
-                    >
-                      {generatedQrUrl}
-                    </small>
                   </div>
 
                   <div
@@ -1865,27 +2114,132 @@ function App() {
                       Print Table QR Card
                     </button>
                     <button type="button" onClick={handleCopyQrLink}>
-                      {qrCopied ? "✓ Link Copied!" : "Copy Guest Link"}
+                      {qrCopied ? "✓ Link Copied!" : "Copy Event Link"}
                     </button>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {mcTab === "events" && (
+              <div className="pending-section">
+                <h3>Multi-Event Setup & Access Security</h3>
+                <p>
+                  Launch Bagga for any event—Wedding, Kwanjula, Birthday,
+                  Conference, Concert, or Hackathon—with its own isolated data,
+                  Guest Passcode, MC PIN, and Host Vault PIN.
+                </p>
+
+                <form
+                  className="wish-form"
+                  style={{ maxWidth: "540px", margin: "1.25rem auto" }}
+                  onSubmit={handleCreateOrUpdateEvent}
+                >
+                  <label htmlFor="new-event-name">Event Name</label>
+                  <input
+                    id="new-event-name"
+                    type="text"
+                    placeholder="e.g., Kampala Tech Summit 2026 or Sarah's 25th"
+                    value={newEventName}
+                    onChange={(e) => setNewEventName(e.target.value)}
+                    required
+                  />
+
+                  <label htmlFor="new-event-type">Event Category</label>
+                  <select
+                    id="new-event-type"
+                    value={newEventType}
+                    onChange={(e) => setNewEventType(e.target.value)}
+                    style={{
+                      width: "100%",
+                      padding: "0.85rem",
+                      borderRadius: "8px",
+                      marginBottom: "1rem",
+                    }}
+                  >
+                    {EVENT_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+
+                  <label htmlFor="new-event-code">
+                    Event Code / Slug (auto-generated if left blank)
+                  </label>
+                  <input
+                    id="new-event-code"
+                    type="text"
+                    placeholder="e.g., kampala-summit-2026"
+                    value={newEventCodeInput}
+                    onChange={(e) => setNewEventCodeInput(e.target.value)}
+                  />
+
+                  <label htmlFor="new-guest-passcode">
+                    Guest Access Passcode (stops uninvited gatecrashers)
+                  </label>
+                  <input
+                    id="new-guest-passcode"
+                    type="text"
+                    placeholder="e.g., 4829 or VIP26"
+                    value={newGuestPasscode}
+                    onChange={(e) => setNewGuestPasscode(e.target.value)}
+                    required
+                  />
+
+                  <label htmlFor="new-mc-pin">MC & Staff Console PIN</label>
+                  <input
+                    id="new-mc-pin"
+                    type="text"
+                    inputMode="numeric"
+                    value={newMcPin}
+                    onChange={(e) => setNewMcPin(e.target.value)}
+                    required
+                  />
+
+                  <label htmlFor="new-host-pin">Host / Couple Archive PIN</label>
+                  <input
+                    id="new-host-pin"
+                    type="text"
+                    inputMode="numeric"
+                    value={newHostPin}
+                    onChange={(e) => setNewHostPin(e.target.value)}
+                    required
+                  />
+
+                  <button type="submit" className="submit-button">
+                    Create & Switch to Event
+                  </button>
+
+                  {eventSetupStatus && (
+                    <div
+                      className="success-message"
+                      role="status"
+                      style={{ marginTop: "1rem" }}
+                    >
+                      <p>{eventSetupStatus}</p>
+                    </div>
+                  )}
+                </form>
               </div>
             )}
           </section>
         </main>
       )}
 
-      {/* ==================== 2. KEEPSAKE VAULT (/keepsake) ==================== */}
+      {/* ==================== 2. HOST / EVENT ARCHIVE (/keepsake) ==================== */}
       {isKeepsake && !coupleUnlocked && (
         <main
           className="wish-section"
           style={{ minHeight: "75vh", paddingTop: "4rem" }}
         >
-          <p className="eyebrow">PRIVATE KEEPSAKE</p>
-          <h2>Host & Couple Memory Vault</h2>
+          <p className="eyebrow">
+            PRIVATE ARCHIVE • {activeEventConfig.event_name.toUpperCase()}
+          </p>
+          <h2>Host & Organizer Event Archive</h2>
           <p>
-            Enter the vault PIN to read and listen to all saved celebration
-            memories.
+            Enter the private Host PIN to view and listen to all saved messages
+            and official media for this event.
           </p>
 
           <form
@@ -1893,12 +2247,12 @@ function App() {
             style={{ maxWidth: "420px", margin: "1.5rem auto" }}
             onSubmit={(e) => handleUnlock(e, "couple")}
           >
-            <label htmlFor="couple-pin-input">Keepsake PIN</label>
+            <label htmlFor="couple-pin-input">Archive PIN</label>
             <input
               id="couple-pin-input"
               type="password"
               inputMode="numeric"
-              placeholder="Enter 4-digit PIN"
+              placeholder="Enter Host PIN"
               value={pinInput}
               onChange={(e) => {
                 setPinInput(e.target.value);
@@ -1912,7 +2266,7 @@ function App() {
               </p>
             )}
             <button type="submit" className="submit-button">
-              Open Keepsake Vault
+              Open Event Archive
             </button>
           </form>
         </main>
@@ -1921,11 +2275,13 @@ function App() {
       {isKeepsake && coupleUnlocked && (
         <main className="saved-wishes" style={{ paddingTop: "3rem" }}>
           <div className="dashboard-heading">
-            <p className="eyebrow">FOREVER ARCHIVE</p>
-            <h2>Bagga Keepsake Book</h2>
+            <p className="eyebrow">
+              FOREVER ARCHIVE • {activeEventConfig.event_type || "EVENT"}
+            </p>
+            <h2>{activeEventConfig.event_name} — Keepsake Archive</h2>
             <p>
-              Every approved written note, voice recording, and official
-              photographer album from your celebration.
+              Every approved written note, voice recording, and official media
+              album from your event.
             </p>
             <div
               className="preview-actions"
@@ -1942,8 +2298,8 @@ function App() {
                 disabled={isGeneratingStory || approvedWishes.length === 0}
               >
                 {isGeneratingStory
-                  ? "Crafting AI Foreword..."
-                  : "Generate AI Celebration Story"}
+                  ? "Crafting AI Summary..."
+                  : "Generate AI Event Summary"}
               </button>
               {activeGalleryUrl && (
                 <a
@@ -1952,14 +2308,14 @@ function App() {
                   rel="noopener noreferrer"
                   className="secondary-button"
                 >
-                  Open Photographer Photo Gallery
+                  Open Event Photo Gallery
                 </a>
               )}
               <button type="button" onClick={() => window.print()}>
-                Save / Print Memory Book
+                Save / Print Archive
               </button>
               <button type="button" onClick={() => handleLock("couple")}>
-                Lock Vault
+                Lock Archive
               </button>
             </div>
           </div>
@@ -1973,8 +2329,8 @@ function App() {
                 marginBottom: "2rem",
               }}
             >
-              <p className="eyebrow">AI KEEPSAKE FOREWORD</p>
-              <h3>The Story of Your Celebration</h3>
+              <p className="eyebrow">AI EVENT HIGHLIGHTS</p>
+              <h3>The Story of {activeEventConfig.event_name}</h3>
               <p style={{ whiteSpace: "pre-line", lineHeight: 1.7 }}>
                 {aiStory}
               </p>
@@ -1983,7 +2339,7 @@ function App() {
 
           {approvedWishes.length === 0 ? (
             <p style={{ textAlign: "center" }}>
-              Approved wishes will be preserved here for the hosts and couple.
+              Approved messages will be preserved here for the event hosts.
             </p>
           ) : (
             approvedWishes.map((wish) => {
@@ -2014,21 +2370,24 @@ function App() {
       {!isMC && !isKeepsake && (
         <main>
           <section className="hero" id="home">
-            <p className="eyebrow">A MOMENT WORTH REMEMBERING</p>
+            <p className="eyebrow">
+              {activeEventConfig.event_name.toUpperCase()} •{" "}
+              {(activeEventConfig.event_type || "LIVE EVENT").toUpperCase()}
+            </p>
             <h1 className="hero-title">
-              <span>Your words deserve</span>
-              <span className="hero-highlight">to be remembered.</span>
+              <span>Your voice & words</span>
+              <span className="hero-highlight">make the moment live.</span>
             </h1>
             <p className="hero-description">
-              Leave a written wish, record a voice blessing in your preferred
-              language, or send a quiet note to the event organizers in real
+              Share a live message, record a voice note in your preferred
+              language, or send a private note to the event organizers in real
               time.
             </p>
             <div className="hero-buttons">
               <a href="#send-wish" className="primary-button">
-                Leave a Message
+                Participate Now
               </a>
-              {activeGalleryUrl ? (
+              {guestVerified && activeGalleryUrl ? (
                 <a
                   href={activeGalleryUrl}
                   target="_blank"
@@ -2039,31 +2398,31 @@ function App() {
                 </a>
               ) : (
                 <a href="#how-it-works" className="secondary-button">
-                  Discover Bagga
+                  How Bagga Works
                 </a>
               )}
             </div>
             <div className="hero-note">
-              <span></span>Bagga — for celebration wishes, voice memories, live
-              venue care, and keepsakes.
+              <span></span>Bagga — verified guest participation, voice
+              memories, live venue care, and keepsakes.
             </div>
           </section>
 
           <section className="how-section" id="how-it-works">
             <p className="eyebrow">A MEMORY IN THREE SIMPLE STEPS</p>
-            <h2>Make your words part of the celebration</h2>
+            <h2>Be part of the live event experience</h2>
             <p>
-              Type or speak from the heart, preview before sending, and share in
-              the celebration.
+              Verify your guest pass, write or speak from the heart, and share
+              with the room.
             </p>
 
             <div className="steps-grid">
               <div className="step-card">
                 <span className="step-number">01</span>
-                <h3>Write or Record</h3>
+                <h3>Verify & Write or Record</h3>
                 <p>
-                  Type a heartfelt wish, record a 60-second voice note, or send
-                  private feedback to the MC.
+                  Scan the official event QR or enter your Guest Passcode to
+                  type a message, record a 60s voice note, or whisper to staff.
                 </p>
               </div>
 
@@ -2071,96 +2430,343 @@ function App() {
                 <span className="step-number">02</span>
                 <h3>Preview & Submit</h3>
                 <p>
-                  Read or listen back to your memory before sending it live.
+                  Read or listen back to your message before sending it to the
+                  MC moderation desk.
                 </p>
               </div>
 
               <div className="step-card">
                 <span className="step-number">03</span>
-                <h3>Make It Memorable</h3>
+                <h3>Live Screen & Archive</h3>
                 <p>
-                  Approved wishes appear on the live screen and stay saved in
-                  the keepsake book.
+                  Approved messages appear on the live screen and stay saved in
+                  the private event archive.
                 </p>
               </div>
             </div>
           </section>
 
           <section className="wish-section" id="send-wish">
-            <p className="eyebrow">A NOTE FROM THE HEART</p>
-            <h2>Leave a beautiful memory</h2>
-            <p>
-              Choose whether to send a public celebration wish or a private note
-              to the event team.
+            <p className="eyebrow">
+              {activeEventConfig.event_name.toUpperCase()}
             </p>
+            <h2>Share a message or whisper to organizers</h2>
 
-            {activeGalleryUrl && (
-              <div
-                style={{
-                  maxWidth: "520px",
-                  margin: "0 auto 1.5rem",
-                  padding: "1rem 1.25rem",
-                  borderRadius: "12px",
-                  border: "1px solid #e7ddd3",
-                  background: "#fdfbf7",
-                  textAlign: "center",
-                }}
+            {!guestVerified && activeEventConfig.guest_passcode ? (
+              <form
+                className="wish-form"
+                style={{ maxWidth: "440px", margin: "1.5rem auto" }}
+                onSubmit={handleVerifyGuestPass}
               >
-                <p style={{ marginBottom: "0.65rem", fontWeight: 500 }}>
-                  Looking for photos from today's celebration?
+                <p className="eyebrow">INVITED GUEST ACCESS GATE</p>
+                <h3 style={{ marginBottom: "0.5rem" }}>
+                  Enter Event Guest Passcode
+                </h3>
+                <p style={{ marginBottom: "1rem" }}>
+                  To protect guest privacy, event photos, and live screen
+                  messages, please enter the passcode on your table card or
+                  invitation.
                 </p>
-                <a
-                  href={activeGalleryUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="secondary-button"
+                <label htmlFor="guest-passcode-input">Guest Passcode</label>
+                <input
+                  id="guest-passcode-input"
+                  type="password"
+                  placeholder="Enter passcode"
+                  value={guestPassInput}
+                  onChange={(e) => {
+                    setGuestPassInput(e.target.value);
+                    setGuestPassError("");
+                  }}
+                  required
+                />
+                {guestPassError && (
+                  <p style={{ color: "#b91c1c", marginBottom: "0.75rem" }}>
+                    {guestPassError}
+                  </p>
+                )}
+                <button type="submit" className="submit-button">
+                  Unlock Event Access
+                </button>
+              </form>
+            ) : (
+              <>
+                <p>
+                  Choose whether to send a message for the live screen or a
+                  private note to the event team.
+                </p>
+
+                {activeGalleryUrl && (
+                  <div
+                    style={{
+                      maxWidth: "520px",
+                      margin: "0 auto 1.5rem",
+                      padding: "1rem 1.25rem",
+                      borderRadius: "12px",
+                      border: "1px solid #e7ddd3",
+                      background: "#fdfbf7",
+                      textAlign: "center",
+                    }}
+                  >
+                    <p style={{ marginBottom: "0.65rem", fontWeight: 500 }}>
+                      Verified Guest Access: Browse & download official event
+                      photos
+                    </p>
+                    <a
+                      href={activeGalleryUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="secondary-button"
+                    >
+                      Open Event Photo Gallery
+                    </a>
+                  </div>
+                )}
+
+                <div
+                  className="preview-actions"
+                  style={{ justifyContent: "center", marginBottom: "1.5rem" }}
                 >
-                  Open Photographer Photo Gallery
-                </a>
-              </div>
-            )}
+                  <button
+                    type="button"
+                    className={submissionMode === "wish" ? "submit-button" : ""}
+                    onClick={() => {
+                      stopRecording();
+                      clearAudio();
+                      setSubmissionMode("wish");
+                      setShowPreview(false);
+                      setSuccessMessage("");
+                    }}
+                  >
+                    Message for Live Screen
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      submissionMode === "feedback" ? "submit-button" : ""
+                    }
+                    onClick={() => {
+                      stopRecording();
+                      clearAudio();
+                      setSubmissionMode("feedback");
+                      setShowPreview(false);
+                      setSuccessMessage("");
+                    }}
+                  >
+                    Whisper to Organizers (Private)
+                  </button>
+                </div>
 
-            <div
-              className="preview-actions"
-              style={{ justifyContent: "center", marginBottom: "1.5rem" }}
-            >
-              <button
-                type="button"
-                className={submissionMode === "wish" ? "submit-button" : ""}
-                onClick={() => {
-                  stopRecording();
-                  clearAudio();
-                  setSubmissionMode("wish");
-                  setShowPreview(false);
-                  setSuccessMessage("");
-                }}
-              >
-                Wish for the Couple
-              </button>
-              <button
-                type="button"
-                className={submissionMode === "feedback" ? "submit-button" : ""}
-                onClick={() => {
-                  stopRecording();
-                  clearAudio();
-                  setSubmissionMode("feedback");
-                  setShowPreview(false);
-                  setSuccessMessage("");
-                }}
-              >
-                Whisper to Organizers (Private)
-              </button>
-            </div>
+                {submissionMode === "wish" ? (
+                  <form className="wish-form" onSubmit={handleSubmitWish}>
+                    {!showPreview ? (
+                      <>
+                        <label htmlFor="guest-language">
+                          Language for your message & voice note
+                        </label>
+                        <select
+                          id="guest-language"
+                          value={guestLanguage}
+                          onChange={(e) => setGuestLanguage(e.target.value)}
+                          style={{
+                            width: "100%",
+                            padding: "0.85rem",
+                            borderRadius: "8px",
+                            marginBottom: "1rem",
+                          }}
+                        >
+                          {GUEST_LANGUAGES.map((lang) => (
+                            <option key={lang.code} value={lang.code}>
+                              {lang.label}
+                            </option>
+                          ))}
+                        </select>
 
-            {submissionMode === "wish" ? (
-              <form className="wish-form" onSubmit={handleSubmitWish}>
-                {!showPreview ? (
-                  <>
-                    <label htmlFor="guest-language">
-                      Language for your wish & voice note
+                        <label htmlFor="guest-display-name">Your name</label>
+                        <input
+                          id="guest-display-name"
+                          type="text"
+                          placeholder="How should we address you?"
+                          autoComplete="name"
+                          value={guestName}
+                          onChange={(e) => {
+                            setGuestName(e.target.value);
+                            setSuccessMessage("");
+                          }}
+                          required
+                        />
+
+                        <div
+                          className="preview-actions"
+                          style={{ margin: "0.75rem 0" }}
+                        >
+                          <button
+                            type="button"
+                            className={
+                              wishType === "text" ? "submit-button" : ""
+                            }
+                            onClick={() => {
+                              stopRecording();
+                              clearAudio();
+                              setWishType("text");
+                            }}
+                          >
+                            Write a Message
+                          </button>
+                          <button
+                            type="button"
+                            className={
+                              wishType === "audio" ? "submit-button" : ""
+                            }
+                            onClick={() => setWishType("audio")}
+                          >
+                            Record Voice Note
+                          </button>
+                        </div>
+
+                        {wishType === "text" ? (
+                          <>
+                            <label htmlFor="message">Your message</label>
+                            <textarea
+                              id="message"
+                              placeholder="Write something meaningful..."
+                              rows="5"
+                              maxLength={500}
+                              value={message}
+                              onChange={(e) => {
+                                setMessage(e.target.value);
+                                setSuccessMessage("");
+                              }}
+                              required
+                            />
+                            <div className="character-counter">
+                              {message.length} / 500 characters
+                            </div>
+                          </>
+                        ) : (
+                          <div style={{ margin: "1rem 0", textAlign: "center" }}>
+                            {!isRecording && !audioPreviewUrl && (
+                              <button
+                                type="button"
+                                className="submit-button"
+                                onClick={() => startRecording("wish")}
+                              >
+                                Tap to Start Recording (Max 60s)
+                              </button>
+                            )}
+
+                            {isRecording && recordingTarget === "wish" && (
+                              <div>
+                                <p>Recording... {recordingSeconds}s / 60s</p>
+                                <button
+                                  type="button"
+                                  className="submit-button"
+                                  onClick={stopRecording}
+                                >
+                                  Stop Recording
+                                </button>
+                              </div>
+                            )}
+
+                            {audioPreviewUrl &&
+                              !isRecording &&
+                              recordingTarget === "wish" && (
+                                <div>
+                                  <audio
+                                    controls
+                                    src={audioPreviewUrl}
+                                    style={{
+                                      width: "100%",
+                                      marginBottom: "0.75rem",
+                                    }}
+                                  />
+                                  <button type="button" onClick={clearAudio}>
+                                    Re-record Voice Note
+                                  </button>
+                                </div>
+                              )}
+
+                            <label
+                              htmlFor="audio-caption"
+                              style={{
+                                display: "block",
+                                marginTop: "1rem",
+                                textAlign: "left",
+                              }}
+                            >
+                              Optional short note (speech-to-text fills text
+                              automatically)
+                            </label>
+                            <input
+                              id="audio-caption"
+                              type="text"
+                              placeholder="e.g., Shoutout from Table 4"
+                              value={message}
+                              onChange={(e) => setMessage(e.target.value)}
+                            />
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          className="submit-button"
+                          onClick={handlePreview}
+                        >
+                          Preview Your Message
+                        </button>
+                      </>
+                    ) : (
+                      <div className="wish-preview">
+                        <p className="eyebrow">
+                          YOUR MESSAGE • {LANG_BADGE[guestLanguage] || "English"}
+                        </p>
+                        <h3>Ready to send</h3>
+                        <p>
+                          <strong>From:</strong> {guestName}
+                        </p>
+                        {wishType === "audio" && audioPreviewUrl && (
+                          <audio
+                            controls
+                            src={audioPreviewUrl}
+                            style={{ width: "100%", margin: "0.75rem 0" }}
+                          />
+                        )}
+                        {message && <p className="preview-message">{message}</p>}
+
+                        <div className="preview-actions">
+                          <button
+                            type="button"
+                            onClick={() => setShowPreview(false)}
+                            disabled={isSubmitting}
+                          >
+                            Edit Message
+                          </button>
+                          <button
+                            type="submit"
+                            className="submit-button"
+                            disabled={isSubmitting}
+                          >
+                            {isSubmitting
+                              ? submitStatusText || "Sending..."
+                              : "Submit Message"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {successMessage && (
+                      <div className="success-message" role="status">
+                        <h3>Thank you for sharing!</h3>
+                        <p>{successMessage}</p>
+                      </div>
+                    )}
+                  </form>
+                ) : (
+                  <form className="wish-form" onSubmit={handleSubmitFeedback}>
+                    <label htmlFor="fb-language">
+                      Language for your note or voice report
                     </label>
                     <select
-                      id="guest-language"
+                      id="fb-language"
                       value={guestLanguage}
                       onChange={(e) => setGuestLanguage(e.target.value)}
                       style={{
@@ -2177,18 +2783,39 @@ function App() {
                       ))}
                     </select>
 
-                    <label htmlFor="guest-display-name">Your name</label>
-                    <input
-                      id="guest-display-name"
-                      type="text"
-                      placeholder="How should we address you?"
-                      autoComplete="name"
-                      value={guestName}
-                      onChange={(e) => {
-                        setGuestName(e.target.value);
-                        setSuccessMessage("");
+                    <label htmlFor="fb-category">What is this about?</label>
+                    <select
+                      id="fb-category"
+                      value={feedbackCategory}
+                      onChange={(e) => setFeedbackCategory(e.target.value)}
+                      style={{
+                        width: "100%",
+                        padding: "0.85rem",
+                        borderRadius: "8px",
+                        marginBottom: "1rem",
                       }}
-                      required
+                    >
+                      <option value="Comfort & Seating">
+                        Comfort & Seating
+                      </option>
+                      <option value="Food & Refreshments">
+                        Food & Refreshments
+                      </option>
+                      <option value="Sound & Music">Sound & Music</option>
+                      <option value="Compliment / Praise">
+                        Compliment / Praise
+                      </option>
+                    </select>
+
+                    <label htmlFor="table-zone">
+                      Table number or area (optional)
+                    </label>
+                    <input
+                      id="table-zone"
+                      type="text"
+                      placeholder="e.g., Table 4, Near the stage"
+                      value={tableZone}
+                      onChange={(e) => setTableZone(e.target.value)}
                     />
 
                     <div
@@ -2197,42 +2824,44 @@ function App() {
                     >
                       <button
                         type="button"
-                        className={wishType === "text" ? "submit-button" : ""}
+                        className={
+                          feedbackInputType === "text" ? "submit-button" : ""
+                        }
                         onClick={() => {
                           stopRecording();
                           clearAudio();
-                          setWishType("text");
+                          setFeedbackInputType("text");
                         }}
                       >
-                        Write a Wish
+                        Type Note
                       </button>
                       <button
                         type="button"
-                        className={wishType === "audio" ? "submit-button" : ""}
-                        onClick={() => setWishType("audio")}
+                        className={
+                          feedbackInputType === "audio" ? "submit-button" : ""
+                        }
+                        onClick={() => setFeedbackInputType("audio")}
                       >
-                        Record Voice Note
+                        Record Voice Report
                       </button>
                     </div>
 
-                    {wishType === "text" ? (
+                    {feedbackInputType === "text" ? (
                       <>
-                        <label htmlFor="message">Your message</label>
+                        <label htmlFor="fb-note">
+                          Your private note to the MC / organizers
+                        </label>
                         <textarea
-                          id="message"
-                          placeholder="Write something meaningful..."
-                          rows="5"
-                          maxLength={500}
-                          value={message}
+                          id="fb-note"
+                          rows="4"
+                          placeholder="Let us know how we can make your experience better right now, or share praise for the team..."
+                          value={feedbackNote}
                           onChange={(e) => {
-                            setMessage(e.target.value);
+                            setFeedbackNote(e.target.value);
                             setSuccessMessage("");
                           }}
                           required
                         />
-                        <div className="character-counter">
-                          {message.length} / 500 characters
-                        </div>
                       </>
                     ) : (
                       <div style={{ margin: "1rem 0", textAlign: "center" }}>
@@ -2240,13 +2869,13 @@ function App() {
                           <button
                             type="button"
                             className="submit-button"
-                            onClick={() => startRecording("wish")}
+                            onClick={() => startRecording("feedback")}
                           >
-                            Tap to Start Recording (Max 60s)
+                            Tap to Record Private Voice Note (Max 60s)
                           </button>
                         )}
 
-                        {isRecording && recordingTarget === "wish" && (
+                        {isRecording && recordingTarget === "feedback" && (
                           <div>
                             <p>Recording... {recordingSeconds}s / 60s</p>
                             <button
@@ -2261,7 +2890,7 @@ function App() {
 
                         {audioPreviewUrl &&
                           !isRecording &&
-                          recordingTarget === "wish" && (
+                          recordingTarget === "feedback" && (
                             <div>
                               <audio
                                 controls
@@ -2278,7 +2907,7 @@ function App() {
                           )}
 
                         <label
-                          htmlFor="audio-caption"
+                          htmlFor="fb-audio-note"
                           style={{
                             display: "block",
                             marginTop: "1rem",
@@ -2289,275 +2918,58 @@ function App() {
                           automatically)
                         </label>
                         <input
-                          id="audio-caption"
+                          id="fb-audio-note"
                           type="text"
-                          placeholder="e.g., Blessing from Uncle David & family"
-                          value={message}
-                          onChange={(e) => setMessage(e.target.value)}
+                          placeholder="e.g., Audio clip about Table 6"
+                          value={feedbackNote}
+                          onChange={(e) => setFeedbackNote(e.target.value)}
                         />
                       </div>
                     )}
 
-                    <button
-                      type="button"
-                      className="submit-button"
-                      onClick={handlePreview}
-                    >
-                      Preview Your Message
-                    </button>
-                  </>
-                ) : (
-                  <div className="wish-preview">
-                    <p className="eyebrow">
-                      YOUR MESSAGE • {LANG_BADGE[guestLanguage] || "English"}
-                    </p>
-                    <h3>A little something for you</h3>
-                    <p>
-                      <strong>From:</strong> {guestName}
-                    </p>
-                    {wishType === "audio" && audioPreviewUrl && (
-                      <audio
-                        controls
-                        src={audioPreviewUrl}
-                        style={{ width: "100%", margin: "0.75rem 0" }}
-                      />
-                    )}
-                    {message && <p className="preview-message">{message}</p>}
-
-                    <div className="preview-actions">
-                      <button
-                        type="button"
-                        onClick={() => setShowPreview(false)}
-                        disabled={isSubmitting}
-                      >
-                        Edit Message
-                      </button>
-                      <button
-                        type="submit"
-                        className="submit-button"
-                        disabled={isSubmitting}
-                      >
-                        {isSubmitting
-                          ? submitStatusText || "Sending..."
-                          : "Submit Message"}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {successMessage && (
-                  <div className="success-message" role="status">
-                    <h3>Thank you for sharing!</h3>
-                    <p>{successMessage}</p>
-                  </div>
-                )}
-              </form>
-            ) : (
-              <form className="wish-form" onSubmit={handleSubmitFeedback}>
-                <label htmlFor="fb-language">
-                  Language for your note or voice report
-                </label>
-                <select
-                  id="fb-language"
-                  value={guestLanguage}
-                  onChange={(e) => setGuestLanguage(e.target.value)}
-                  style={{
-                    width: "100%",
-                    padding: "0.85rem",
-                    borderRadius: "8px",
-                    marginBottom: "1rem",
-                  }}
-                >
-                  {GUEST_LANGUAGES.map((lang) => (
-                    <option key={lang.code} value={lang.code}>
-                      {lang.label}
-                    </option>
-                  ))}
-                </select>
-
-                <label htmlFor="fb-category">What is this about?</label>
-                <select
-                  id="fb-category"
-                  value={feedbackCategory}
-                  onChange={(e) => setFeedbackCategory(e.target.value)}
-                  style={{
-                    width: "100%",
-                    padding: "0.85rem",
-                    borderRadius: "8px",
-                    marginBottom: "1rem",
-                  }}
-                >
-                  <option value="Comfort & Seating">Comfort & Seating</option>
-                  <option value="Food & Refreshments">
-                    Food & Refreshments
-                  </option>
-                  <option value="Sound & Music">Sound & Music</option>
-                  <option value="Compliment / Praise">
-                    Compliment / Praise
-                  </option>
-                </select>
-
-                <label htmlFor="table-zone">
-                  Table number or area (optional)
-                </label>
-                <input
-                  id="table-zone"
-                  type="text"
-                  placeholder="e.g., Table 4, Near the entrance"
-                  value={tableZone}
-                  onChange={(e) => setTableZone(e.target.value)}
-                />
-
-                <div
-                  className="preview-actions"
-                  style={{ margin: "0.75rem 0" }}
-                >
-                  <button
-                    type="button"
-                    className={
-                      feedbackInputType === "text" ? "submit-button" : ""
-                    }
-                    onClick={() => {
-                      stopRecording();
-                      clearAudio();
-                      setFeedbackInputType("text");
-                    }}
-                  >
-                    Type Note
-                  </button>
-                  <button
-                    type="button"
-                    className={
-                      feedbackInputType === "audio" ? "submit-button" : ""
-                    }
-                    onClick={() => setFeedbackInputType("audio")}
-                  >
-                    Record Voice Report
-                  </button>
-                </div>
-
-                {feedbackInputType === "text" ? (
-                  <>
-                    <label htmlFor="fb-note">
-                      Your private note to the MC / organizers
-                    </label>
-                    <textarea
-                      id="fb-note"
-                      rows="4"
-                      placeholder="Let us know how we can make your experience better right now, or share praise for the team..."
-                      value={feedbackNote}
-                      onChange={(e) => {
-                        setFeedbackNote(e.target.value);
-                        setSuccessMessage("");
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.5rem",
+                        margin: "0.75rem 0 1.25rem",
                       }}
-                      required
-                    />
-                  </>
-                ) : (
-                  <div style={{ margin: "1rem 0", textAlign: "center" }}>
-                    {!isRecording && !audioPreviewUrl && (
-                      <button
-                        type="button"
-                        className="submit-button"
-                        onClick={() => startRecording("feedback")}
-                      >
-                        Tap to Record Private Voice Note (Max 60s)
-                      </button>
-                    )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isUrgent}
+                        onChange={(e) => setIsUrgent(e.target.checked)}
+                        style={{ width: "auto" }}
+                      />
+                      Needs immediate attention during the event
+                    </label>
 
-                    {isRecording && recordingTarget === "feedback" && (
-                      <div>
-                        <p>Recording... {recordingSeconds}s / 60s</p>
-                        <button
-                          type="button"
-                          className="submit-button"
-                          onClick={stopRecording}
-                        >
-                          Stop Recording
-                        </button>
+                    <button
+                      type="submit"
+                      className="submit-button"
+                      disabled={isSubmitting}
+                    >
+                      {isSubmitting
+                        ? submitStatusText || "Sending..."
+                        : "Send Privately to Organizers"}
+                    </button>
+
+                    {successMessage && (
+                      <div className="success-message" role="status">
+                        <h3>Note Received</h3>
+                        <p>{successMessage}</p>
                       </div>
                     )}
-
-                    {audioPreviewUrl &&
-                      !isRecording &&
-                      recordingTarget === "feedback" && (
-                        <div>
-                          <audio
-                            controls
-                            src={audioPreviewUrl}
-                            style={{
-                              width: "100%",
-                              marginBottom: "0.75rem",
-                            }}
-                          />
-                          <button type="button" onClick={clearAudio}>
-                            Re-record Voice Note
-                          </button>
-                        </div>
-                      )}
-
-                    <label
-                      htmlFor="fb-audio-note"
-                      style={{
-                        display: "block",
-                        marginTop: "1rem",
-                        textAlign: "left",
-                      }}
-                    >
-                      Optional short note (speech-to-text fills text
-                      automatically)
-                    </label>
-                    <input
-                      id="fb-audio-note"
-                      type="text"
-                      placeholder="e.g., Audio clip about Table 6 seating"
-                      value={feedbackNote}
-                      onChange={(e) => setFeedbackNote(e.target.value)}
-                    />
-                  </div>
+                  </form>
                 )}
-
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "0.5rem",
-                    margin: "0.75rem 0 1.25rem",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isUrgent}
-                    onChange={(e) => setIsUrgent(e.target.checked)}
-                    style={{ width: "auto" }}
-                  />
-                  Needs immediate attention during the event
-                </label>
-
-                <button
-                  type="submit"
-                  className="submit-button"
-                  disabled={isSubmitting}
-                >
-                  {isSubmitting
-                    ? submitStatusText || "Sending..."
-                    : "Send Privately to Organizers"}
-                </button>
-
-                {successMessage && (
-                  <div className="success-message" role="status">
-                    <h3>Note Received</h3>
-                    <p>{successMessage}</p>
-                  </div>
-                )}
-              </form>
+              </>
             )}
           </section>
         </main>
       )}
 
       <footer>
-        <p>Bagga © 2026. Made for meaningful moments.</p>
+        <p>Bagga © 2026. Built for every memorable event.</p>
       </footer>
     </div>
   );
